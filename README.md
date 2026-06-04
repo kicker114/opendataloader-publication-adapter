@@ -1,0 +1,45 @@
+# OpenDataLoader Publication Adapter
+
+Small output adapter for OpenDataLoader PDF JSON.
+
+It does not modify OpenDataLoader itself. The intended pipeline is:
+
+```text
+PDF -> opendataloader-pdf -> original JSON -> publication_adapter.py -> review Markdown
+```
+
+## What It Changes
+
+- Removes page markers by generating Markdown from JSON directly.
+- Merges conservative cross-page paragraph breaks.
+- Repairs drop caps when the oversized first letter is already present in JSON.
+- Reorders high-confidence two-column pages by column.
+- Keeps tables out of paragraph merging and renders them as Markdown tables when possible.
+
+## What It Does Not Guess
+
+- It does not recover missing OCR text.
+- It does not split a table of contents that OpenDataLoader already emitted as one flat paragraph.
+- It does not force column reflow on pages with three or more detected x-clusters.
+
+## Usage
+
+```zsh
+python3 publication_adapter.py \
+  /path/to/opendataloader-output.json \
+  -o /path/to/output.publication.md
+```
+
+Example:
+
+```zsh
+python3 publication_adapter.py \
+  '/Users/kicker114/Downloads/opendataloader-pdf-测试/测试.json' \
+  -o '/Users/kicker114/Downloads/opendataloader-pdf-测试/测试.publication.md'
+```
+
+## Development
+
+```zsh
+python3 -m unittest
+```
