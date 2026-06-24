@@ -69,6 +69,15 @@ class DetachedBlock:
 
 
 @dataclass(frozen=True)
+class StructuredBlock:
+    kind: str
+    page: int
+    title: str
+    content: str
+    source_indexes: frozenset[int]
+
+
+@dataclass(frozen=True)
 class DetachableBlockRules:
     top_band_ratio: float = 0.88
     bottom_band_ratio: float = 0.22
@@ -117,6 +126,9 @@ def adapt(
     ordered = order_elements(elements)
     if detachable_blocks:
         ordered, _ = remove_page_furniture(ordered, detachable_rules)
+        ordered, structured = separate_structured_blocks(ordered, detachable_rules)
+    else:
+        structured = []
     repaired = repair_drop_caps(ordered)
     if footnote_pairing:
         repaired, footnotes = pair_footnotes(repaired)
@@ -129,6 +141,8 @@ def adapt(
     blocks = render_blocks(repaired)
     if footnotes:
         blocks.append(render_footnotes(footnotes))
+    if structured:
+        blocks.append(render_structured_blocks(structured))
     if detached:
         blocks.append(render_detached_blocks(detached))
     return "\n\n".join(block for block in blocks if block.strip()).strip() + "\n"
@@ -160,6 +174,97 @@ def separate_insert_blocks(
         else:
             kept.append(element)
     return kept, detached
+
+
+def separate_structured_blocks(
+    elements: list[Element],
+    rules: DetachableBlockRules,
+) -> tuple[list[Element], list[StructuredBlock]]:
+    kept: list[Element] = []
+    structured: list[StructuredBlock] = []
+    used_indexes: set[int] = set()
+    page_elements: dict[int, list[Element]] = {}
+    for element in elements:
+        page_elements.setdefault(element.page, []).append(element)
+
+    for element in elements:
+        if element.type != "table" or element.index in used_indexes:
+            continue
+        structured.append(build_structured_table_block(element, page_elements.get(element.page, []), used_indexes))
+
+    for element in elements:
+        if element.index in used_indexes:
+            continue
+        if is_structured_figure_anchor(element):
+            structured.append(build_structured_figure_block(element, page_elements.get(element.page, []), used_indexes))
+
+    for element in elements:
+        if element.index in used_indexes:
+            continue
+        if element.type == "caption" and is_structured_caption(element, page_elements.get(element.page, [])):
+            structured.append(build_structured_caption_block(element))
+            used_indexes.add(element.index)
+            continue
+        kept.append(element)
+    return kept, structured
+
+
+def build_structured_table_block(table: Element, page_items: list[Element], used_indexes: set[int]) -> StructuredBlock:
+    used_indexes.add(table.index)
+    caption = nearest_structured_caption(table, page_items, used_indexes)
+    notes = structured_table_notes(table, page_items, used_indexes)
+    parts: list[str] = []
+    title = caption.content.strip() if caption else f"Table p{table.page}"
+    if caption:
+        used_indexes.add(caption.index)
+    table_md = render_table(table.raw)
+    if table_md:
+        parts.append(table_md)
+    if notes:
+        for note in notes:
+            used_indexes.add(note.index)
+        parts.append("\n".join(f"- {normalize_text(note.content)}" for note in notes if normalize_text(note.content)))
+    source_indexes = {table.index}
+    if caption:
+        source_indexes.add(caption.index)
+    for note in notes:
+        source_indexes.add(note.index)
+    return StructuredBlock("table", table.page, title, "\n\n".join(part for part in parts if part.strip()), frozenset(source_indexes))
+
+
+def build_structured_caption_block(caption: Element) -> StructuredBlock:
+    text = normalize_text(caption.content)
+    return StructuredBlock("caption", caption.page, f"Caption p{caption.page}", text, frozenset({caption.index}))
+
+
+def build_structured_figure_block(anchor: Element, page_items: list[Element], used_indexes: set[int]) -> StructuredBlock:
+    used_indexes.add(anchor.index)
+    labels = structured_figure_labels(anchor, page_items, used_indexes)
+    parts: list[str] = []
+    for label in labels:
+        used_indexes.add(label.index)
+    if labels:
+        parts.append("\n".join(normalize_text(label.content) for label in labels if normalize_text(label.content)))
+    source_indexes = {anchor.index}
+    for label in labels:
+        source_indexes.add(label.index)
+    return StructuredBlock(
+        "figure",
+        anchor.page,
+        normalize_text(anchor.content),
+        "\n\n".join(part for part in parts if part.strip()),
+        frozenset(source_indexes),
+    )
+
+
+def render_structured_blocks(blocks: list[StructuredBlock]) -> str:
+    lines = ["## Structured Blocks"]
+    for block in blocks:
+        lines.append(f"### {block.title}")
+        content = block.content.strip()
+        if content:
+            lines.append(content)
+    return "\n".join(lines)
 
 
 def render_detached_blocks(blocks: list[DetachedBlock]) -> str:
@@ -610,6 +715,122 @@ def render_element(element: Element) -> str:
     if element.type == "caption":
         return f"> {text}"
     return text
+
+
+def is_structured_caption(element: Element, page_elements: list[Element]) -> bool:
+    if element.type != "caption" or not element.bbox:
+        return False
+    text = normalize_text(element.content)
+    if not text:
+        return False
+    if not re.match(r"^(table|figure|fig\.|chart|graph|图|表)\b|^(table|figure|fig\.|chart|graph|图|表)\s*[:.]?", text, re.I):
+        return False
+    return any(item.type == "table" and item.page == element.page for item in page_elements)
+
+
+def is_structured_figure_anchor(element: Element) -> bool:
+    if element.type not in BODY_TYPES | {"list item", "heading"}:
+        return False
+    text = normalize_text(element.content)
+    if not text:
+        return False
+    if len(text) > 320:
+        return False
+    if element.font_size and element.font_size > 10.5:
+        return False
+    return bool(re.match(r"^(figure|fig\.|chart|graph|diagram|图)\b", text, re.I))
+
+
+def nearest_structured_caption(table: Element, page_elements: list[Element], used_indexes: set[int]) -> Element | None:
+    if not table.bbox:
+        return None
+    candidates = [
+        item
+        for item in page_elements
+        if item.index not in used_indexes
+        and item.type == "caption"
+        and item.bbox
+        and item.page == table.page
+        and _bbox_overlap_ratio(item.bbox, table.bbox) >= 0.22
+        and abs(item.y0 - table.y1) <= 140
+    ]
+    if not candidates:
+        return None
+    return sorted(candidates, key=lambda item: (abs(item.y0 - table.y1), item.index))[0]
+
+
+def structured_figure_labels(anchor: Element, page_elements: list[Element], used_indexes: set[int]) -> list[Element]:
+    if not anchor.bbox:
+        return []
+    candidates = [
+        item
+        for item in page_elements
+        if item.index not in used_indexes
+        and item.page == anchor.page
+        and item.type in BODY_TYPES | {"list item"}
+        and item.bbox
+        and len(normalize_text(item.content)) <= 24
+        and min(abs(item.y0 - anchor.y1), abs(anchor.y0 - item.y1)) <= 260
+        and _bbox_overlap_ratio(item.bbox, anchor.bbox) >= 0.04
+    ]
+    labels: list[Element] = []
+    for item in candidates:
+        text = normalize_text(item.content)
+        if not text:
+            continue
+        if re.fullmatch(r"[\d\s]+", text):
+            labels.append(item)
+            continue
+        if re.fullmatch(r"[A-Za-z][A-Za-z0-9()/%-]{0,24}", text):
+            labels.append(item)
+            continue
+    return sorted(labels, key=lambda item: (item.y0, item.index))
+
+
+def structured_table_notes(table: Element, page_elements: list[Element], used_indexes: set[int]) -> list[Element]:
+    if not table.bbox:
+        return []
+    candidates = [
+        item
+        for item in page_elements
+        if item.index not in used_indexes
+        and item.page == table.page
+        and item.type in {"paragraph", "text block", "list item"}
+        and item.bbox
+        and _bbox_overlap_ratio(item.bbox, table.bbox) >= 0.16
+        and min(abs(item.y0 - table.y1), abs(table.y0 - item.y1)) <= 180
+    ]
+    notes: list[Element] = []
+    for item in candidates:
+        text = normalize_text(item.content)
+        if not text:
+            continue
+        if looks_like_table_note(text, item):
+            notes.append(item)
+    return sorted(notes, key=lambda item: (item.y0, item.index))
+
+
+def looks_like_table_note(text: str, element: Element) -> bool:
+    prefix = text.lower()
+    if prefix.startswith(("note:", "notes:", "source:", "sources:")):
+        return True
+    if re.match(r"^[a-z]\)", text):
+        return True
+    if re.match(r"^[\*\u2020]\s+", text):
+        return True
+    return bool(element.font_size and element.font_size <= 9.0 and len(text) <= 180)
+
+
+def _bbox_overlap_ratio(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    left = max(a[0], b[0])
+    right = min(a[2], b[2])
+    if right <= left:
+        return 0.0
+    intersection = right - left
+    base = min(a[2] - a[0], b[2] - b[0])
+    if base <= 0:
+        return 0.0
+    return intersection / base
 
 
 def should_merge_cross_page(previous: Element, current: Element) -> bool:

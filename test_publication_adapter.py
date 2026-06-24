@@ -111,6 +111,72 @@ class PublicationAdapterTest(unittest.TestCase):
             "Actual body paragraph with enough text.\n\n## Detached Blocks\n- [insert, p1] Small detached note with no marker.\n",
         )
 
+    def test_detachable_blocks_separate_table_and_caption_section(self):
+        elements = [
+            element(0, "paragraph", 2, (10, 500, 300, 525), "Intro body paragraph with enough text.", size=10.0),
+            element(1, "caption", 2, (120, 606, 280, 622), "Table 1. Sample caption", size=8.0),
+            Element(
+                2,
+                "table",
+                2,
+                (120, 430, 330, 600),
+                "",
+                None,
+                None,
+                {
+                    "type": "table",
+                    "rows": [
+                        {
+                            "cells": [
+                                {"content": "Head A"},
+                                {"content": "Head B"},
+                            ]
+                        },
+                        {
+                            "cells": [
+                                {"content": "1"},
+                                {"content": "2"},
+                            ]
+                        },
+                    ],
+                },
+            ),
+            element(3, "paragraph", 2, (120, 404, 320, 420), "Note: sample table note.", size=8.0),
+            element(4, "paragraph", 2, (10, 360, 300, 390), "Closing body paragraph with enough text.", size=10.0),
+        ]
+
+        output = adapt(elements, detachable_blocks=True)
+
+        self.assertIn("Intro body paragraph with enough text.", output)
+        self.assertIn("Closing body paragraph with enough text.", output)
+        self.assertIn("## Structured Blocks", output)
+        self.assertIn("### Table 1. Sample caption", output)
+        self.assertIn("| Head A | Head B |", output)
+        self.assertIn("- Note: sample table note.", output)
+        self.assertNotIn("Table 1. Sample caption\n\n|", output)
+        self.assertNotIn("Note: sample table note.\n\nClosing body paragraph", output)
+
+    def test_detachable_blocks_separate_figure_anchor_section(self):
+        elements = [
+            element(0, "paragraph", 3, (10, 500, 300, 525), "Intro body paragraph with enough text.", size=10.0),
+            element(1, "paragraph", 3, (80, 360, 260, 390), "Figure 31. Population chart", size=8.0),
+            element(2, "paragraph", 3, (80, 410, 120, 425), "12", size=8.0),
+            element(3, "paragraph", 3, (80, 385, 120, 400), "10", size=8.0),
+            element(4, "paragraph", 3, (80, 345, 120, 360), "8", size=8.0),
+            element(5, "paragraph", 3, (10, 300, 300, 330), "Closing body paragraph with enough text.", size=10.0),
+        ]
+
+        output = adapt(elements, detachable_blocks=True)
+
+        self.assertIn("## Structured Blocks", output)
+        self.assertIn("### Figure 31. Population chart", output)
+        self.assertIn("12", output)
+        self.assertIn("10", output)
+        self.assertIn("8", output)
+        self.assertIn("Intro body paragraph with enough text.", output)
+        self.assertIn("Closing body paragraph with enough text.", output)
+        self.assertNotIn("Figure 31. Population chart\n\n12", output)
+
     def test_plain_marker_does_not_rewrite_decimal_numbers(self):
         elements = [
             element(0, "paragraph", 1, (10, 500, 300, 525), "The value was 1.4 million.4", size=10.0),
