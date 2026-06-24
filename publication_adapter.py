@@ -60,6 +60,26 @@ class FootnoteDefinition:
     remove_indexes: frozenset[int]
 
 
+@dataclass(frozen=True)
+class DetachedBlock:
+    kind: str
+    page: int
+    content: str
+    source_indexes: frozenset[int]
+
+
+@dataclass(frozen=True)
+class DetachableBlockRules:
+    top_band_ratio: float = 0.88
+    bottom_band_ratio: float = 0.22
+    small_font_ratio: float = 0.9
+    max_running_header_font_ratio: float = 1.3
+    max_running_header_chars: int = 90
+
+
+DEFAULT_DETACHABLE_RULES = DetachableBlockRules()
+
+
 def load_elements(path: Path, include_footnote_candidates: bool = False) -> list[Element]:
     data = json.loads(path.read_text(errors="replace"))
     elements: list[Element] = []
@@ -88,17 +108,67 @@ def load_elements(path: Path, include_footnote_candidates: bool = False) -> list
     return elements
 
 
-def adapt(elements: list[Element], footnote_pairing: bool = False) -> str:
+def adapt(
+    elements: list[Element],
+    footnote_pairing: bool = False,
+    detachable_blocks: bool = False,
+    detachable_rules: DetachableBlockRules = DEFAULT_DETACHABLE_RULES,
+) -> str:
     ordered = order_elements(elements)
+    if detachable_blocks:
+        ordered, _ = remove_page_furniture(ordered, detachable_rules)
     repaired = repair_drop_caps(ordered)
     if footnote_pairing:
         repaired, footnotes = pair_footnotes(repaired)
     else:
         footnotes = []
+    if detachable_blocks:
+        repaired, detached = separate_insert_blocks(repaired, detachable_rules)
+    else:
+        detached = []
     blocks = render_blocks(repaired)
     if footnotes:
         blocks.append(render_footnotes(footnotes))
+    if detached:
+        blocks.append(render_detached_blocks(detached))
     return "\n\n".join(block for block in blocks if block.strip()).strip() + "\n"
+
+
+def remove_page_furniture(
+    elements: list[Element],
+    rules: DetachableBlockRules,
+) -> tuple[list[Element], list[DetachedBlock]]:
+    kept: list[Element] = []
+    removed: list[DetachedBlock] = []
+    for element in elements:
+        if is_page_furniture(element, elements, rules):
+            removed.append(DetachedBlock("page-furniture", element.page, element.content, frozenset({element.index})))
+        else:
+            kept.append(element)
+    return kept, removed
+
+
+def separate_insert_blocks(
+    elements: list[Element],
+    rules: DetachableBlockRules,
+) -> tuple[list[Element], list[DetachedBlock]]:
+    kept: list[Element] = []
+    detached: list[DetachedBlock] = []
+    for element in elements:
+        if is_insert_block(element, elements, rules):
+            detached.append(DetachedBlock("insert", element.page, element.content, frozenset({element.index})))
+        else:
+            kept.append(element)
+    return kept, detached
+
+
+def render_detached_blocks(blocks: list[DetachedBlock]) -> str:
+    lines = ["## Detached Blocks"]
+    for block in blocks:
+        text = normalize_text(block.content)
+        if text:
+            lines.append(f"- [{block.kind}, p{block.page}] {text}")
+    return "\n".join(lines)
 
 
 def pair_footnotes(elements: list[Element]) -> tuple[list[Element], list[tuple[str, str]]]:
@@ -149,9 +219,12 @@ def collect_footnote_definitions(elements: list[Element]) -> list[FootnoteDefini
         parsed = parse_footnote_definition(element, elements)
         if parsed:
             marker, text = parsed
-            definitions.append(
-                FootnoteDefinition(footnote_label(marker, element), marker, element.page, text, frozenset({element.index}))
-            )
+            remove_indexes = {element.index}
+            continuation = next_cross_page_footnote_continuation(element, elements)
+            if continuation:
+                text = merge_text(text, continuation.content)
+                remove_indexes.add(continuation.index)
+            definitions.append(FootnoteDefinition(footnote_label(marker, element), marker, element.page, text, frozenset(remove_indexes)))
     return definitions
 
 
@@ -239,6 +312,31 @@ def next_footnote_continuation(
     return candidate
 
 
+def next_cross_page_footnote_continuation(element: Element, elements: list[Element]) -> Element | None:
+    if TERMINAL_RE.search(element.content.strip()):
+        return None
+    candidates = [
+        candidate
+        for candidate in elements
+        if candidate.page == element.page + 1
+        and candidate.type in BODY_TYPES
+        and candidate.bbox
+        and is_page_bottom(candidate, elements)
+        and not FOOTNOTE_DEF_RE.match(normalize_text(candidate.content))
+    ]
+    if not candidates:
+        return None
+    body_size = page_body_font_size(element.page + 1, elements)
+    small = [
+        candidate
+        for candidate in candidates
+        if not body_size or not candidate.font_size or candidate.font_size < body_size * 0.9
+    ]
+    if not small:
+        return None
+    return sorted(small, key=lambda item: (item.y0, item.index))[0]
+
+
 def rewrite_footnote_references(content: str, definitions: list[FootnoteDefinition]) -> tuple[str, set[str]]:
     used: set[str] = set()
     rewritten = content
@@ -278,6 +376,75 @@ def page_body_font_size(page: int, elements: list[Element]) -> float | None:
         and len(item.content.strip()) >= 20
     ]
     return median(sizes) if sizes else None
+
+
+def is_page_furniture(element: Element, elements: list[Element], rules: DetachableBlockRules) -> bool:
+    if not element.bbox:
+        return False
+    text = normalize_text(element.content)
+    if not text:
+        return False
+    if element.type in {"heading", "table", "caption"}:
+        return False
+    if len(text) > rules.max_running_header_chars:
+        return False
+    if not is_page_top(element, elements, rules):
+        return False
+    if not looks_like_running_header(text):
+        return False
+    body_size = page_body_font_size(element.page, elements)
+    font_ratio = rules.max_running_header_font_ratio if has_letters(text) else rules.small_font_ratio
+    if body_size and element.font_size and element.font_size > body_size * font_ratio:
+        return False
+    return True
+
+
+def is_insert_block(element: Element, elements: list[Element], rules: DetachableBlockRules) -> bool:
+    if not element.bbox or element.type not in BODY_TYPES | {"list item"}:
+        return False
+    text = normalize_text(element.content)
+    if not text:
+        return False
+    if not is_page_bottom_with_rules(element, elements, rules):
+        return False
+    body_size = page_body_font_size(element.page, elements)
+    if body_size and element.font_size and element.font_size >= body_size * rules.small_font_ratio:
+        return False
+    return True
+
+
+def looks_like_running_header(text: str) -> bool:
+    if re.fullmatch(r"\d{3,4}", text):
+        return True
+    if re.fullmatch(r"\d{1,4}\s+\S.{0,80}", text):
+        return True
+    if re.fullmatch(r"\S.{0,80}\s+\d{1,4}", text):
+        return True
+    return False
+
+
+def has_letters(text: str) -> bool:
+    return any(char.isalpha() for char in text)
+
+
+def is_page_top(element: Element, elements: list[Element], rules: DetachableBlockRules) -> bool:
+    boxes = [item.bbox for item in elements if item.page == element.page and item.bbox]
+    if not boxes or not element.bbox:
+        return False
+    page_bottom = min(box[1] for box in boxes)
+    page_top = max(box[3] for box in boxes)
+    page_height = max(1.0, page_top - page_bottom)
+    return element.y0 >= page_bottom + page_height * rules.top_band_ratio
+
+
+def is_page_bottom_with_rules(element: Element, elements: list[Element], rules: DetachableBlockRules) -> bool:
+    boxes = [item.bbox for item in elements if item.page == element.page and item.bbox]
+    if not boxes or not element.bbox:
+        return False
+    page_bottom = min(box[1] for box in boxes)
+    page_top = max(box[3] for box in boxes)
+    page_height = max(1.0, page_top - page_bottom)
+    return element.y1 <= page_bottom + page_height * rules.bottom_band_ratio
 
 
 def is_page_bottom(element: Element, elements: list[Element]) -> bool:
@@ -595,11 +762,17 @@ def main() -> int:
         action="store_true",
         help="Pair small page-bottom footnotes with inline <sup>N</sup> references and emit GFM footnotes.",
     )
+    parser.add_argument(
+        "--detachable-blocks",
+        action="store_true",
+        help="Apply configured detachable-block rules: remove page furniture and separate insert blocks.",
+    )
     args = parser.parse_args()
 
     markdown = adapt(
-        load_elements(args.json_path, include_footnote_candidates=args.footnote_pairing),
+        load_elements(args.json_path, include_footnote_candidates=args.footnote_pairing or args.detachable_blocks),
         footnote_pairing=args.footnote_pairing,
+        detachable_blocks=args.detachable_blocks,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(markdown)

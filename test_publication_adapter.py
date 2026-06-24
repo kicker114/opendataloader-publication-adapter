@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from publication_adapter import Element, adapt, load_elements
+from publication_adapter import DEFAULT_DETACHABLE_RULES, Element, adapt, load_elements, remove_page_furniture
 
 
 def element(index, kind, page, bbox, content, font="Body", size=10.0):
@@ -63,6 +63,52 @@ class PublicationAdapterTest(unittest.TestCase):
         self.assertEqual(
             adapt(elements, footnote_pairing=True),
             "A sentence ends here.[^p5-star] More body text.\n\n[^p5-star]: Star footnote explains the sentence.\n",
+        )
+
+    def test_pairs_cross_page_star_footnote_continuation(self):
+        elements = [
+            element(0, "paragraph", 5, (10, 500, 300, 525), "A sentence ends here.* More body text.", size=10.0),
+            element(1, "paragraph", 5, (10, 35, 300, 50), "* Star footnote starts,", size=7.0),
+            element(2, "paragraph", 6, (10, 500, 300, 525), "Next page body text.", size=10.0),
+            element(3, "paragraph", 6, (10, 35, 300, 50), "and continues on the next page.", size=7.0),
+        ]
+
+        self.assertEqual(
+            adapt(elements, footnote_pairing=True),
+            "A sentence ends here.[^p5-star] More body text.\n\nNext page body text.\n\n[^p5-star]: Star footnote starts, and continues on the next page.\n",
+        )
+
+    def test_detachable_blocks_remove_running_header(self):
+        elements = [
+            element(0, "paragraph", 2, (10, 590, 180, 610), "386 Life Story", size=8.0),
+            element(1, "paragraph", 2, (10, 400, 300, 430), "Actual body paragraph with enough text.", size=10.0),
+        ]
+
+        self.assertEqual(
+            adapt(elements, detachable_blocks=True),
+            "Actual body paragraph with enough text.\n",
+        )
+
+    def test_detachable_blocks_keep_top_chart_number(self):
+        elements = [
+            element(0, "paragraph", 2, (10, 590, 30, 610), "12", size=8.0),
+            element(1, "paragraph", 2, (10, 400, 300, 430), "Actual body paragraph with enough text.", size=8.5),
+        ]
+
+        kept, removed = remove_page_furniture(elements, DEFAULT_DETACHABLE_RULES)
+
+        self.assertEqual([item.content for item in kept], ["12", "Actual body paragraph with enough text."])
+        self.assertEqual(removed, [])
+
+    def test_detachable_blocks_separate_unmatched_small_bottom_insert(self):
+        elements = [
+            element(0, "paragraph", 1, (10, 500, 300, 525), "Actual body paragraph with enough text.", size=10.0),
+            element(1, "paragraph", 1, (10, 35, 300, 50), "Small detached note with no marker.", size=7.0),
+        ]
+
+        self.assertEqual(
+            adapt(elements, detachable_blocks=True),
+            "Actual body paragraph with enough text.\n\n## Detached Blocks\n- [insert, p1] Small detached note with no marker.\n",
         )
 
     def test_plain_marker_does_not_rewrite_decimal_numbers(self):
