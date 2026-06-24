@@ -258,13 +258,23 @@ def build_structured_figure_block(anchor: Element, page_items: list[Element], us
 
 
 def render_structured_blocks(blocks: list[StructuredBlock]) -> str:
-    lines = ["## Structured Blocks"]
+    grouped: dict[str, list[StructuredBlock]] = {"table": [], "figure": [], "caption": []}
     for block in blocks:
-        lines.append(f"### {block.title}")
-        content = block.content.strip()
-        if content:
-            lines.append(content)
-    return "\n".join(lines)
+        grouped.setdefault(block.kind, []).append(block)
+
+    sections: list[str] = []
+    for section_title, kinds in (("Tables", ["table"]), ("Figures", ["figure"]), ("Captions", ["caption"])):
+        section_blocks = [block for kind in kinds for block in grouped.get(kind, [])]
+        if not section_blocks:
+            continue
+        lines = [f"## {section_title}"]
+        for block in section_blocks:
+            lines.append(f"### {block.title}")
+            content = block.content.strip()
+            if content:
+                lines.append(content)
+        sections.append("\n".join(lines))
+    return "\n\n".join(sections)
 
 
 def render_detached_blocks(blocks: list[DetachedBlock]) -> str:

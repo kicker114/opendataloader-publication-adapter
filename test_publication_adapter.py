@@ -149,7 +149,7 @@ class PublicationAdapterTest(unittest.TestCase):
 
         self.assertIn("Intro body paragraph with enough text.", output)
         self.assertIn("Closing body paragraph with enough text.", output)
-        self.assertIn("## Structured Blocks", output)
+        self.assertIn("## Tables", output)
         self.assertIn("### Table 1. Sample caption", output)
         self.assertIn("| Head A | Head B |", output)
         self.assertIn("- Note: sample table note.", output)
@@ -168,7 +168,7 @@ class PublicationAdapterTest(unittest.TestCase):
 
         output = adapt(elements, detachable_blocks=True)
 
-        self.assertIn("## Structured Blocks", output)
+        self.assertIn("## Figures", output)
         self.assertIn("### Figure 31. Population chart", output)
         self.assertIn("12", output)
         self.assertIn("10", output)
@@ -176,6 +176,31 @@ class PublicationAdapterTest(unittest.TestCase):
         self.assertIn("Intro body paragraph with enough text.", output)
         self.assertIn("Closing body paragraph with enough text.", output)
         self.assertNotIn("Figure 31. Population chart\n\n12", output)
+
+    def test_detachable_blocks_render_sections_by_kind(self):
+        elements = [
+            element(0, "paragraph", 1, (10, 500, 300, 525), "Body paragraph with enough text.", size=10.0),
+            Element(
+                1,
+                "table",
+                1,
+                (120, 430, 330, 600),
+                "",
+                None,
+                None,
+                {
+                    "type": "table",
+                    "rows": [[{"content": "A"}, {"content": "B"}]],
+                },
+            ),
+            element(2, "paragraph", 2, (80, 360, 260, 390), "Figure 1. Example figure", size=8.0),
+        ]
+
+        output = adapt(elements, detachable_blocks=True)
+
+        self.assertIn("## Tables", output)
+        self.assertIn("## Figures", output)
+        self.assertLess(output.index("## Tables"), output.index("## Figures"))
 
     def test_plain_marker_does_not_rewrite_decimal_numbers(self):
         elements = [
