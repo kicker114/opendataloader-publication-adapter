@@ -15,6 +15,7 @@ PDF -> opendataloader-pdf -> original JSON -> publication_adapter.py -> review M
 - Repairs drop caps when the oversized first letter is already present in JSON.
 - Reorders high-confidence two-column pages by column.
 - Keeps tables out of paragraph merging and renders them as Markdown tables when possible.
+- Optionally pairs page-bottom footnotes with inline references as GFM footnotes.
 
 ## What It Does Not Guess
 
@@ -29,6 +30,17 @@ python3 publication_adapter.py \
   /path/to/opendataloader-output.json \
   -o /path/to/output.publication.md
 ```
+
+With opt-in footnote pairing:
+
+```zsh
+python3 publication_adapter.py \
+  /path/to/opendataloader-output.json \
+  -o /path/to/output.publication.md \
+  --footnote-pairing
+```
+
+Footnote pairing rewrites body `<sup>N</sup>` markers to `[^N]` only when a matching small page-bottom `N text` definition is detected. Unmatched candidates stay in the body so content is not silently dropped.
 
 Example:
 

@@ -16,6 +16,7 @@ TEXT_TYPES = {"paragraph", "heading", "list item", "caption", "text block"}
 BODY_TYPES = {"paragraph", "text block"}
 BLOCK_TYPES = TEXT_TYPES | {"list", "table"}
 TERMINAL_RE = re.compile(r"""[.!?;:)"'\]\}]\s*$""")
+FOOTNOTE_DEF_RE = re.compile(r"^\s*(\d{1,3}|[*#])[\).:\]]?\s+(.+)$")
 
 
 @dataclass(frozen=True)
@@ -50,14 +51,26 @@ class Element:
         return max(0.0, self.x1 - self.x0)
 
 
-def load_elements(path: Path) -> list[Element]:
+@dataclass(frozen=True)
+class FootnoteDefinition:
+    number: str
+    marker: str
+    page: int
+    text: str
+    remove_indexes: frozenset[int]
+
+
+def load_elements(path: Path, include_footnote_candidates: bool = False) -> list[Element]:
     data = json.loads(path.read_text(errors="replace"))
     elements: list[Element] = []
+    block_types = BLOCK_TYPES | {"footer"} if include_footnote_candidates else BLOCK_TYPES
     for index, item in enumerate(data.get("kids", [])):
         if not isinstance(item, dict):
             continue
         item_type = str(item.get("type", "")).strip()
-        if item_type not in BLOCK_TYPES:
+        if item_type not in block_types:
+            continue
+        if item_type == "footer" and not FOOTNOTE_DEF_RE.match(normalize_text(_content(item))):
             continue
         bbox = _bbox(item.get("bounding box"))
         elements.append(
@@ -75,11 +88,206 @@ def load_elements(path: Path) -> list[Element]:
     return elements
 
 
-def adapt(elements: list[Element]) -> str:
+def adapt(elements: list[Element], footnote_pairing: bool = False) -> str:
     ordered = order_elements(elements)
     repaired = repair_drop_caps(ordered)
+    if footnote_pairing:
+        repaired, footnotes = pair_footnotes(repaired)
+    else:
+        footnotes = []
     blocks = render_blocks(repaired)
+    if footnotes:
+        blocks.append(render_footnotes(footnotes))
     return "\n\n".join(block for block in blocks if block.strip()).strip() + "\n"
+
+
+def pair_footnotes(elements: list[Element]) -> tuple[list[Element], list[tuple[str, str]]]:
+    definitions = collect_footnote_definitions(elements)
+    if not definitions:
+        return elements, []
+
+    used_numbers: set[str] = set()
+    rewritten: dict[int, Element] = {}
+    definition_indexes = {index for definition in definitions for index in definition.remove_indexes}
+
+    for element in elements:
+        if element.index in definition_indexes:
+            continue
+        page_definitions = [definition for definition in definitions if definition.page == element.page]
+        content, used = rewrite_footnote_references(element.content, page_definitions)
+        if used:
+            used_numbers.update(used)
+            rewritten[element.index] = replace(element, content=content)
+
+    paired: list[Element] = []
+    footnotes: list[tuple[str, str]] = []
+    emitted: set[str] = set()
+    remove_indexes = {
+        index
+        for definition in definitions
+        if definition.number in used_numbers
+        for index in definition.remove_indexes
+    }
+    for element in elements:
+        if element.index in remove_indexes:
+            continue
+        for definition in definitions:
+            if definition.number in used_numbers and definition.number not in emitted:
+                footnotes.append((definition.number, definition.text))
+                emitted.add(definition.number)
+        paired.append(rewritten.get(element.index, element))
+    return paired, footnotes
+
+
+def collect_footnote_definitions(elements: list[Element]) -> list[FootnoteDefinition]:
+    definitions: list[FootnoteDefinition] = []
+    by_index = {element.index: offset for offset, element in enumerate(elements)}
+    for element in elements:
+        if element.type == "list":
+            definitions.extend(parse_footnote_list(element, elements, by_index))
+            continue
+        parsed = parse_footnote_definition(element, elements)
+        if parsed:
+            marker, text = parsed
+            definitions.append(
+                FootnoteDefinition(footnote_label(marker, element), marker, element.page, text, frozenset({element.index}))
+            )
+    return definitions
+
+
+def parse_footnote_definition(element: Element, page_elements: list[Element]) -> tuple[str, str] | None:
+    if element.type not in BODY_TYPES | {"list item", "footer"}:
+        return None
+    if not element.bbox:
+        return None
+    match = FOOTNOTE_DEF_RE.match(normalize_text(element.content))
+    if not match:
+        return None
+    body_size = page_body_font_size(element.page, page_elements)
+    if body_size and element.font_size and element.font_size >= body_size * 0.9:
+        return None
+    if not is_page_bottom(element, page_elements):
+        return None
+    return match.group(1), match.group(2).strip()
+
+
+def footnote_label(marker: str, element: Element) -> str:
+    if marker == "*":
+        return f"p{element.page}-star"
+    if marker == "#":
+        return f"p{element.page}-hash"
+    return marker
+
+
+def parse_footnote_list(
+    element: Element,
+    page_elements: list[Element],
+    by_index: dict[int, int],
+) -> list[FootnoteDefinition]:
+    if not element.bbox or not is_page_bottom(element, page_elements):
+        return []
+    items = element.raw.get("list items")
+    if not isinstance(items, list):
+        return []
+    parsed: list[tuple[str, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        text = normalize_text(list_item_content(item))
+        match = FOOTNOTE_DEF_RE.match(text)
+        if not match:
+            return []
+        item_size = _float(item.get("font size"))
+        body_size = page_body_font_size(element.page, page_elements)
+        if body_size and item_size and item_size >= body_size * 0.9:
+            return []
+        parsed.append((match.group(1), match.group(2).strip()))
+    if not parsed:
+        return []
+
+    remove_indexes = {element.index}
+    continuation = next_footnote_continuation(element, page_elements, by_index)
+    if continuation:
+        number, text = parsed[-1]
+        parsed[-1] = (number, merge_text(text, continuation.content))
+        remove_indexes.add(continuation.index)
+
+    return [
+        FootnoteDefinition(footnote_label(marker, element), marker, element.page, text, frozenset(remove_indexes))
+        for marker, text in parsed
+    ]
+
+
+def next_footnote_continuation(
+    element: Element,
+    page_elements: list[Element],
+    by_index: dict[int, int],
+) -> Element | None:
+    offset = by_index.get(element.index)
+    if offset is None or offset + 1 >= len(page_elements):
+        return None
+    candidate = page_elements[offset + 1]
+    if candidate.page != element.page or candidate.type not in BODY_TYPES:
+        return None
+    if FOOTNOTE_DEF_RE.match(normalize_text(candidate.content)):
+        return None
+    if not candidate.bbox or not is_page_bottom(candidate, page_elements):
+        return None
+    body_size = page_body_font_size(candidate.page, page_elements)
+    if body_size and candidate.font_size and candidate.font_size >= body_size * 0.9:
+        return None
+    return candidate
+
+
+def rewrite_footnote_references(content: str, definitions: list[FootnoteDefinition]) -> tuple[str, set[str]]:
+    used: set[str] = set()
+    rewritten = content
+    for definition in sorted(definitions, key=lambda item: len(item.marker), reverse=True):
+        if definition.marker == "*":
+            patterns = [re.compile(r"(?<=\S)\*")]
+        elif definition.marker == "#":
+            patterns = [re.compile(r"(?<=\S)#")]
+        else:
+            marker = re.escape(definition.marker)
+            patterns = [
+                re.compile(rf"<sup>\s*{marker}\s*</sup>"),
+                re.compile(rf"(?<!\d\.)(?<=[.!?;:)\"'\]”’]){marker}\b"),
+            ]
+        count = 0
+        for pattern in patterns:
+            rewritten, pattern_count = pattern.subn(f"[^{definition.number}]", rewritten)
+            count += pattern_count
+        if count:
+            used.add(definition.number)
+    return rewritten, used
+
+
+def render_footnotes(footnotes: list[tuple[str, str]]) -> str:
+    return "\n".join(f"[^{number}]: {normalize_text(text)}" for number, text in footnotes)
+
+
+def page_body_font_size(page: int, elements: list[Element]) -> float | None:
+    sizes = [
+        item.font_size
+        for item in elements
+        if item.page == page
+        and item.type in BODY_TYPES
+        and item.font_size
+        and item.bbox
+        and not is_page_bottom(item, elements)
+        and len(item.content.strip()) >= 20
+    ]
+    return median(sizes) if sizes else None
+
+
+def is_page_bottom(element: Element, elements: list[Element]) -> bool:
+    boxes = [item.bbox for item in elements if item.page == element.page and item.bbox]
+    if not boxes or not element.bbox:
+        return False
+    page_bottom = min(box[1] for box in boxes)
+    page_top = max(box[3] for box in boxes)
+    page_height = max(1.0, page_top - page_bottom)
+    return element.y1 <= page_bottom + page_height * 0.5
 
 
 def order_elements(elements: list[Element]) -> list[Element]:
@@ -291,6 +499,21 @@ def render_list(raw: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def list_item_content(raw: dict[str, Any]) -> str:
+    parts: list[str] = []
+    content = raw.get("content")
+    if isinstance(content, str) and content.strip():
+        parts.append(content)
+    kids = raw.get("kids")
+    if isinstance(kids, list):
+        for child in kids:
+            if isinstance(child, dict):
+                text = _content(child)
+                if text:
+                    parts.append(text)
+    return " ".join(parts)
+
+
 def _content(raw: dict[str, Any]) -> str:
     content = raw.get("content")
     if isinstance(content, str):
@@ -367,9 +590,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("json_path", type=Path)
     parser.add_argument("-o", "--output", type=Path, required=True)
+    parser.add_argument(
+        "--footnote-pairing",
+        action="store_true",
+        help="Pair small page-bottom footnotes with inline <sup>N</sup> references and emit GFM footnotes.",
+    )
     args = parser.parse_args()
 
-    markdown = adapt(load_elements(args.json_path))
+    markdown = adapt(
+        load_elements(args.json_path, include_footnote_candidates=args.footnote_pairing),
+        footnote_pairing=args.footnote_pairing,
+    )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(markdown)
     print(f"Wrote {args.output}")

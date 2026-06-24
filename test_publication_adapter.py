@@ -1,6 +1,8 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from publication_adapter import Element, adapt
+from publication_adapter import Element, adapt, load_elements
 
 
 def element(index, kind, page, bbox, content, font="Body", size=10.0):
@@ -29,6 +31,113 @@ class PublicationAdapterTest(unittest.TestCase):
             adapt(elements),
             "left top paragraph with enough text\n\nleft lower paragraph with enough text\n\nright top paragraph with enough text\n\nright lower paragraph with enough text\n",
         )
+
+    def test_pairs_page_bottom_footnote_when_enabled(self):
+        elements = [
+            element(0, "paragraph", 1, (10, 500, 300, 525), "A claim<sup>1</sup> continues in the body.", size=10.0),
+            element(1, "paragraph", 1, (10, 35, 300, 50), "1 Footnote explains the claim.", size=7.0),
+        ]
+
+        self.assertEqual(
+            adapt(elements, footnote_pairing=True),
+            "A claim[^1] continues in the body.\n\n[^1]: Footnote explains the claim.\n",
+        )
+
+    def test_pairs_plain_punctuation_footnote_marker(self):
+        elements = [
+            element(0, "paragraph", 1, (10, 500, 300, 525), "A sentence ends here.1 More body text.", size=10.0),
+            element(1, "paragraph", 1, (10, 35, 300, 50), "1 Footnote explains the sentence.", size=7.0),
+        ]
+
+        self.assertEqual(
+            adapt(elements, footnote_pairing=True),
+            "A sentence ends here.[^1] More body text.\n\n[^1]: Footnote explains the sentence.\n",
+        )
+
+    def test_pairs_star_footnote_marker_on_same_page(self):
+        elements = [
+            element(0, "paragraph", 5, (10, 500, 300, 525), "A sentence ends here.* More body text.", size=10.0),
+            element(1, "paragraph", 5, (10, 35, 300, 50), "* Star footnote explains the sentence.", size=7.0),
+        ]
+
+        self.assertEqual(
+            adapt(elements, footnote_pairing=True),
+            "A sentence ends here.[^p5-star] More body text.\n\n[^p5-star]: Star footnote explains the sentence.\n",
+        )
+
+    def test_plain_marker_does_not_rewrite_decimal_numbers(self):
+        elements = [
+            element(0, "paragraph", 1, (10, 500, 300, 525), "The value was 1.4 million.4", size=10.0),
+            element(1, "paragraph", 1, (10, 35, 300, 50), "4 Footnote explains the value.", size=7.0),
+        ]
+
+        self.assertEqual(
+            adapt(elements, footnote_pairing=True),
+            "The value was 1.4 million.[^4]\n\n[^4]: Footnote explains the value.\n",
+        )
+
+    def test_pairs_page_bottom_footnote_list(self):
+        elements = [
+            element(0, "paragraph", 1, (10, 500, 300, 525), "First claim.1 Second claim.2", size=10.0),
+            Element(
+                1,
+                "list",
+                1,
+                (10, 35, 300, 70),
+                "1. First note 2. Second note",
+                None,
+                None,
+                {
+                    "type": "list",
+                    "list items": [
+                        {"content": "1. First note", "font size": 7.0},
+                        {"content": "2. Second note", "font size": 7.0},
+                    ],
+                },
+            ),
+        ]
+
+        self.assertEqual(
+            adapt(elements, footnote_pairing=True),
+            "First claim.[^1] Second claim.[^2]\n\n[^1]: First note\n[^2]: Second note\n",
+        )
+
+    def test_footnote_pairing_is_opt_in(self):
+        elements = [
+            element(0, "paragraph", 1, (10, 500, 300, 525), "A claim<sup>1</sup> continues in the body.", size=10.0),
+            element(1, "paragraph", 1, (10, 35, 300, 50), "1 Footnote explains the claim.", size=7.0),
+        ]
+
+        self.assertEqual(
+            adapt(elements),
+            "A claim<sup>1</sup> continues in the body.\n\n1 Footnote explains the claim.\n",
+        )
+
+    def test_unmatched_bottom_numbered_text_stays_in_body(self):
+        elements = [
+            element(0, "paragraph", 1, (10, 500, 300, 525), "A body paragraph without a footnote marker.", size=10.0),
+            element(1, "paragraph", 1, (10, 35, 300, 50), "1 A bottom numbered list item.", size=7.0),
+        ]
+
+        self.assertEqual(
+            adapt(elements, footnote_pairing=True),
+            "A body paragraph without a footnote marker.\n\n1 A bottom numbered list item.\n",
+        )
+
+    def test_footer_elements_load_only_for_footnote_pairing(self):
+        raw = """{
+          "kids": [
+            {"type": "paragraph", "page number": 1, "bounding box": [10, 500, 300, 525], "content": "A claim<sup>1</sup> continues in the body.", "font": "Body", "font size": 10},
+            {"type": "footer", "page number": 1, "bounding box": [10, 60, 300, 75], "content": "Chapter footer", "font": "Body", "font size": 7},
+            {"type": "footer", "page number": 1, "bounding box": [10, 35, 300, 50], "content": "1 Footnote explains the claim.", "font": "Body", "font size": 7}
+          ]
+        }"""
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample.json"
+            path.write_text(raw)
+
+            self.assertEqual(len(load_elements(path)), 1)
+            self.assertEqual(len(load_elements(path, include_footnote_candidates=True)), 2)
 
 
 if __name__ == "__main__":
