@@ -131,7 +131,7 @@ def adapt(
         structured = []
     repaired = repair_drop_caps(ordered)
     if footnote_pairing:
-        repaired, footnotes = pair_footnotes(repaired)
+        repaired, footnotes = pair_footnotes(repaired, residual_footnotes=detachable_blocks)
     else:
         footnotes = []
     if detachable_blocks:
@@ -198,6 +198,11 @@ def separate_structured_blocks(
         if is_structured_figure_anchor(element):
             structured.append(build_structured_figure_block(element, page_elements.get(element.page, []), used_indexes))
 
+    for page, page_items in page_elements.items():
+        fragments = structured_diagram_fragments(page_items, used_indexes, rules)
+        if fragments:
+            structured.append(build_structured_diagram_block(page, fragments, used_indexes))
+
     for element in elements:
         if element.index in used_indexes:
             continue
@@ -257,13 +262,22 @@ def build_structured_figure_block(anchor: Element, page_items: list[Element], us
     )
 
 
+def build_structured_diagram_block(page: int, fragments: list[Element], used_indexes: set[int]) -> StructuredBlock:
+    for fragment in fragments:
+        used_indexes.add(fragment.index)
+    content = "\n".join(normalize_text(fragment.content) for fragment in fragments if normalize_text(fragment.content))
+    source_indexes = frozenset(fragment.index for fragment in fragments)
+    title = f"Diagram p{page}"
+    return StructuredBlock("diagram", page, title, content, source_indexes)
+
+
 def render_structured_blocks(blocks: list[StructuredBlock]) -> str:
-    grouped: dict[str, list[StructuredBlock]] = {"table": [], "figure": [], "caption": []}
+    grouped: dict[str, list[StructuredBlock]] = {"table": [], "figure": [], "diagram": [], "caption": []}
     for block in blocks:
         grouped.setdefault(block.kind, []).append(block)
 
     sections: list[str] = []
-    for section_title, kinds in (("Tables", ["table"]), ("Figures", ["figure"]), ("Captions", ["caption"])):
+    for section_title, kinds in (("Tables", ["table"]), ("Figures", ["figure"]), ("Diagrams", ["diagram"]), ("Captions", ["caption"])):
         section_blocks = [block for kind in kinds for block in grouped.get(kind, [])]
         if not section_blocks:
             continue
@@ -286,8 +300,13 @@ def render_detached_blocks(blocks: list[DetachedBlock]) -> str:
     return "\n".join(lines)
 
 
-def pair_footnotes(elements: list[Element]) -> tuple[list[Element], list[tuple[str, str]]]:
+def pair_footnotes(
+    elements: list[Element],
+    residual_footnotes: bool = False,
+) -> tuple[list[Element], list[tuple[str, str]]]:
     definitions = collect_footnote_definitions(elements)
+    if residual_footnotes and definitions:
+        definitions = definitions + collect_residual_footnote_definitions(elements, definitions)
     if not definitions:
         return elements, []
 
@@ -324,7 +343,7 @@ def pair_footnotes(elements: list[Element]) -> tuple[list[Element], list[tuple[s
     return paired, footnotes
 
 
-def collect_footnote_definitions(elements: list[Element]) -> list[FootnoteDefinition]:
+def collect_footnote_definitions(elements: list[Element], residual_footnotes: bool = False) -> list[FootnoteDefinition]:
     definitions: list[FootnoteDefinition] = []
     by_index = {element.index: offset for offset, element in enumerate(elements)}
     for element in elements:
@@ -340,7 +359,31 @@ def collect_footnote_definitions(elements: list[Element]) -> list[FootnoteDefini
                 text = merge_text(text, continuation.content)
                 remove_indexes.add(continuation.index)
             definitions.append(FootnoteDefinition(footnote_label(marker, element), marker, element.page, text, frozenset(remove_indexes)))
+    if residual_footnotes:
+        definitions.extend(collect_residual_footnote_definitions(elements, definitions))
     return definitions
+
+
+def collect_residual_footnote_definitions(
+    elements: list[Element],
+    existing_definitions: list[FootnoteDefinition],
+) -> list[FootnoteDefinition]:
+    existing_indexes = {index for definition in existing_definitions for index in definition.remove_indexes}
+    existing_numbers = {definition.number for definition in existing_definitions}
+    residual: list[FootnoteDefinition] = []
+    for element in elements:
+        if element.index in existing_indexes:
+            continue
+        parsed = parse_residual_footnote_definition(element, elements)
+        if not parsed:
+            continue
+        marker, text = parsed
+        number = footnote_label(marker, element)
+        if number in existing_numbers:
+            continue
+        residual.append(FootnoteDefinition(number, marker, element.page, text, frozenset({element.index})))
+        existing_numbers.add(number)
+    return residual
 
 
 def parse_footnote_definition(element: Element, page_elements: list[Element]) -> tuple[str, str] | None:
@@ -355,6 +398,25 @@ def parse_footnote_definition(element: Element, page_elements: list[Element]) ->
     if body_size and element.font_size and element.font_size >= body_size * 0.9:
         return None
     if not is_page_bottom(element, page_elements):
+        return None
+    return match.group(1), match.group(2).strip()
+
+
+def parse_residual_footnote_definition(element: Element, page_elements: list[Element]) -> tuple[str, str] | None:
+    if element.type not in BODY_TYPES | {"list item", "footer"}:
+        return None
+    if not element.bbox:
+        return None
+    text = normalize_text(element.content)
+    match = FOOTNOTE_DEF_RE.match(text)
+    if not match:
+        return None
+    body_size = page_body_font_size(element.page, page_elements)
+    if body_size and element.font_size and element.font_size >= body_size * 1.05:
+        return None
+    if not is_page_bottom_with_rules(element, page_elements, DetachableBlockRules(bottom_band_ratio=0.32)):
+        return None
+    if len(text) > 260:
         return None
     return match.group(1), match.group(2).strip()
 
@@ -751,6 +813,49 @@ def is_structured_figure_anchor(element: Element) -> bool:
     return bool(re.match(r"^(figure|fig\.|chart|graph|diagram|图)\b", text, re.I))
 
 
+def structured_diagram_fragments(
+    page_items: list[Element],
+    used_indexes: set[int],
+    rules: DetachableBlockRules,
+) -> list[Element]:
+    if not any(item.type in {"table", "caption"} or is_structured_figure_anchor(item) for item in page_items):
+        return []
+    body_size = page_body_font_size(page_items[0].page, page_items) if page_items else None
+    candidates: list[Element] = []
+    for item in page_items:
+        if item.index in used_indexes:
+            continue
+        if item.type not in BODY_TYPES | {"list item"}:
+            continue
+        if not item.bbox:
+            continue
+        text = normalize_text(item.content)
+        if not text or len(text) > 60:
+            continue
+        if is_page_bottom_with_rules(item, page_items, rules):
+            continue
+        if body_size and item.font_size and item.font_size > body_size * 0.96:
+            continue
+        if not looks_like_diagram_fragment(text):
+            continue
+        candidates.append(item)
+    return sorted(candidates, key=lambda item: (item.y0, item.index))
+
+
+def looks_like_diagram_fragment(text: str) -> bool:
+    if not text:
+        return False
+    if re.search(r"[.!?;:]\s*$", text):
+        return False
+    if re.fullmatch(r"[\d\s,]+", text):
+        return True
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9()/%\-]{0,40}", text):
+        return True
+    if len(text.split()) <= 4 and len(text) <= 40:
+        return True
+    return False
+
+
 def nearest_structured_caption(table: Element, page_elements: list[Element], used_indexes: set[int]) -> Element | None:
     if not table.bbox:
         return None
@@ -828,7 +933,7 @@ def looks_like_table_note(text: str, element: Element) -> bool:
         return True
     if re.match(r"^[\*\u2020]\s+", text):
         return True
-    return bool(element.font_size and element.font_size <= 9.0 and len(text) <= 180)
+    return False
 
 
 def _bbox_overlap_ratio(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:

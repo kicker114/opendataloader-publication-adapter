@@ -202,6 +202,63 @@ class PublicationAdapterTest(unittest.TestCase):
         self.assertIn("## Figures", output)
         self.assertLess(output.index("## Tables"), output.index("## Figures"))
 
+    def test_detachable_blocks_extract_diagram_fragments(self):
+        elements = [
+            element(0, "paragraph", 2, (10, 500, 300, 525), "Intro body paragraph with enough text.", size=10.0),
+            Element(
+                1,
+                "table",
+                2,
+                (120, 430, 330, 600),
+                "",
+                None,
+                None,
+                {
+                    "type": "table",
+                    "rows": [[{"content": "A"}, {"content": "B"}]],
+                },
+            ),
+            element(2, "paragraph", 2, (105, 481, 160, 492), "Population(billions)", size=8.0),
+            element(3, "paragraph", 2, (118, 538, 128, 549), "8", size=8.0),
+            element(4, "paragraph", 2, (118, 564, 128, 575), "10", size=8.0),
+            element(5, "paragraph", 2, (118, 590, 128, 601), "12", size=8.0),
+            element(6, "paragraph", 2, (10, 360, 300, 390), "Closing body paragraph with enough text.", size=10.0),
+        ]
+
+        output = adapt(elements, detachable_blocks=True)
+
+        self.assertIn("## Diagrams", output)
+        self.assertIn("Population(billions)", output)
+        self.assertIn("8", output)
+        self.assertIn("10", output)
+        self.assertIn("12", output)
+        self.assertNotIn("Population(billions)\n\nClosing body paragraph", output)
+
+    def test_residual_footnote_sweep_catches_late_small_footnote(self):
+        elements = [
+            element(0, "paragraph", 2, (10, 500, 300, 525), "Body paragraph with enough text and a marker<sup>1</sup>.", size=10.0),
+            element(1, "paragraph", 2, (10, 28, 300, 44), "1 late footnote that should still be removed.", size=7.2),
+            Element(
+                2,
+                "table",
+                2,
+                (120, 430, 330, 600),
+                "",
+                None,
+                None,
+                {
+                    "type": "table",
+                    "rows": [[{"content": "A"}, {"content": "B"}]],
+                },
+            ),
+            element(3, "paragraph", 2, (105, 481, 160, 492), "Population(billions)", size=8.0),
+        ]
+
+        output = adapt(elements, footnote_pairing=True, detachable_blocks=True)
+
+        self.assertIn("[^1]", output)
+        self.assertIn("[^1]: late footnote that should still be removed.", output)
+
     def test_plain_marker_does_not_rewrite_decimal_numbers(self):
         elements = [
             element(0, "paragraph", 1, (10, 500, 300, 525), "The value was 1.4 million.4", size=10.0),
