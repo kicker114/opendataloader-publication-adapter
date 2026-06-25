@@ -234,6 +234,32 @@ class PublicationAdapterTest(unittest.TestCase):
         self.assertIn("12", output)
         self.assertNotIn("Population(billions)\n\nClosing body paragraph", output)
 
+    def test_detachable_blocks_extract_residual_caption_near_table(self):
+        elements = [
+            element(0, "paragraph", 2, (10, 500, 300, 525), "Intro body paragraph with enough text.", size=10.0),
+            Element(
+                1,
+                "table",
+                2,
+                (120, 430, 330, 600),
+                "",
+                None,
+                None,
+                {
+                    "type": "table",
+                    "rows": [[{"content": "A"}, {"content": "B"}]],
+                },
+            ),
+            element(2, "paragraph", 2, (124, 396, 310, 415), "Population from 1950 to 2100.", size=8.0),
+            element(3, "paragraph", 2, (10, 360, 300, 390), "Closing body paragraph with enough text.", size=10.0),
+        ]
+
+        output = adapt(elements, detachable_blocks=True)
+
+        self.assertIn("## Captions", output)
+        self.assertIn("Population from 1950 to 2100.", output)
+        self.assertNotIn("Population from 1950 to 2100.\n\nClosing body paragraph", output)
+
     def test_residual_footnote_sweep_catches_late_small_footnote(self):
         elements = [
             element(0, "paragraph", 2, (10, 500, 300, 525), "Body paragraph with enough text and a marker<sup>1</sup>.", size=10.0),

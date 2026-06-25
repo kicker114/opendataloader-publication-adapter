@@ -184,24 +184,38 @@ def separate_structured_blocks(
     structured: list[StructuredBlock] = []
     used_indexes: set[int] = set()
     page_elements: dict[int, list[Element]] = {}
+    structured_boxes: dict[int, list[tuple[float, float, float, float]]] = {}
     for element in elements:
         page_elements.setdefault(element.page, []).append(element)
 
     for element in elements:
         if element.type != "table" or element.index in used_indexes:
             continue
+        if element.bbox:
+            structured_boxes.setdefault(element.page, []).append(element.bbox)
         structured.append(build_structured_table_block(element, page_elements.get(element.page, []), used_indexes))
 
     for element in elements:
         if element.index in used_indexes:
             continue
         if is_structured_figure_anchor(element):
+            if element.bbox:
+                structured_boxes.setdefault(element.page, []).append(element.bbox)
             structured.append(build_structured_figure_block(element, page_elements.get(element.page, []), used_indexes))
 
     for page, page_items in page_elements.items():
         fragments = structured_diagram_fragments(page_items, used_indexes, rules)
         if fragments:
+            for fragment in fragments:
+                if fragment.bbox:
+                    structured_boxes.setdefault(page, []).append(fragment.bbox)
             structured.append(build_structured_diagram_block(page, fragments, used_indexes))
+
+    for page, page_items in page_elements.items():
+        residual_captions = structured_caption_fragments(page_items, used_indexes, structured_boxes.get(page, []), rules)
+        for caption in residual_captions:
+            structured.append(build_structured_caption_block(caption))
+            used_indexes.add(caption.index)
 
     for element in elements:
         if element.index in used_indexes:
@@ -853,6 +867,64 @@ def looks_like_diagram_fragment(text: str) -> bool:
         return True
     if len(text.split()) <= 4 and len(text) <= 40:
         return True
+    return False
+
+
+def structured_caption_fragments(
+    page_items: list[Element],
+    used_indexes: set[int],
+    structured_boxes: list[tuple[float, float, float, float]],
+    rules: DetachableBlockRules,
+) -> list[Element]:
+    if not structured_boxes:
+        return []
+    body_size = page_body_font_size(page_items[0].page, page_items) if page_items else None
+    candidates: list[Element] = []
+    for item in page_items:
+        if item.index in used_indexes:
+            continue
+        if item.type not in BODY_TYPES | {"list item", "caption"}:
+            continue
+        if not item.bbox:
+            continue
+        text = normalize_text(item.content)
+        if not text or len(text) > 180:
+            continue
+        if body_size and item.font_size and item.font_size > body_size * 0.95:
+            continue
+        if is_page_bottom_with_rules(item, page_items, rules):
+            continue
+        if not bbox_near_any(item.bbox, structured_boxes, padding=120):
+            continue
+        if not looks_like_residual_caption(text):
+            continue
+        candidates.append(item)
+    return sorted(candidates, key=lambda item: (item.y0, item.index))
+
+
+def looks_like_residual_caption(text: str) -> bool:
+    if re.match(r"^(figure|fig\.|table|chart|graph|diagram|photo|image|illustration)\b", text, re.I):
+        return True
+    words = text.split()
+    if len(text) <= 120 and len(words) <= 16:
+        if re.search(r"\d", text):
+            return True
+        if not TERMINAL_RE.search(text):
+            return True
+    return False
+
+
+def bbox_near_any(
+    bbox: tuple[float, float, float, float],
+    others: list[tuple[float, float, float, float]],
+    padding: float,
+) -> bool:
+    for other in others:
+        vertical_gap = min(abs(bbox[1] - other[3]), abs(other[1] - bbox[3]))
+        if vertical_gap > padding:
+            continue
+        if _bbox_overlap_ratio(bbox, other) >= 0.12:
+            return True
     return False
 
 
