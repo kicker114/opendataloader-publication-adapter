@@ -184,6 +184,52 @@ def _find_running_header_indices(
     return frozenset(running)
 
 
+# --- Map-annotation font detection --------------------------------------------
+
+
+MAP_ANNOTATION_FONTS = frozenset({
+    "NatGeoRiddiford",
+    "NatGeoDarley-Light",
+    "NatGeoSternRoman",
+    "NatGeoGrazzini",
+    "NatGeoGrazzini-Bold",
+    "NatGeoGrazzini-Italic",
+    "NatGeoGrazzini-Light",
+})
+
+
+def _is_map_annotation(element: Element) -> bool:
+    """Check if an element is a map/diagram annotation based on font face.
+
+    Also checks list-item children — container elements (e.g. ``type="list"``)
+    often have no font of their own while their children are NatGeo annotations.
+    """
+    if not element.bbox:
+        return False
+    if element.font and any(mf in element.font for mf in MAP_ANNOTATION_FONTS):
+        return True
+    # Check children (list items, kids) for map-annotation fonts
+    for child in _collect_children(element.raw):
+        child_font = child.get("font")
+        if child_font and any(mf in child_font for mf in MAP_ANNOTATION_FONTS):
+            return True
+    return False
+
+
+def _collect_children(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    """Recursively collect all child dicts (kids, list items) from a raw item."""
+    children: list[dict[str, Any]] = []
+    stack = [raw]
+    while stack:
+        node = stack.pop()
+        for key in ("kids", "list items"):
+            for child in node.get(key, []):
+                if isinstance(child, dict):
+                    children.append(child)
+                    stack.append(child)
+    return children
+
+
 # --- Core data types ---------------------------------------------------------
 
 
@@ -902,55 +948,43 @@ def order_elements(elements: list[Element]) -> list[Element]:
 
 
 def order_page(elements: list[Element]) -> list[Element]:
-    columns = detect_two_columns(elements)
-    if not columns:
-        return elements
+    """Order elements on a single page into visual reading order.
 
-    left, right = columns
-    left_items: list[Element] = []
-    right_items: list[Element] = []
-    before_columns: list[Element] = []
-    after_columns: list[Element] = []
-    passthrough: list[Element] = []
+    Pipeline:
+      1. Separate map-annotation elements (font-based detection).
+      2. Attempt N-column detection via X-clustering.
+      3. If columns found : sort by column (left→right, each top→bottom).
+      4. If no columns    : XY topological sort (fallback).
+      5. Map annotations appended at the end for later structured-block
+         handling (they never interleave with body text).
+    """
+    body = [e for e in elements if not _is_map_annotation(e)]
 
-    column_tops = [item.y1 for item in elements if item.bbox and item.type in BODY_TYPES]
-    column_bottoms = [item.y0 for item in elements if item.bbox and item.type in BODY_TYPES]
-    top = max(column_tops) if column_tops else 0.0
-    bottom = min(column_bottoms) if column_bottoms else 0.0
+    # When most elements are map annotations the remaining body pieces
+    # are too sparse for reliable column detection — fall back to XY sort.
+    map_ratio = 1.0 - len(body) / max(len(elements), 1)
+    if map_ratio < 0.6:
+        columns = detect_n_columns(body)
+    else:
+        columns = None
+    if columns and len(columns) >= 2:
+        result = _order_by_n_columns(body, columns)
+    else:
+        result = _order_xy_topological(body)
 
-    for item in elements:
-        if not item.bbox or item.type == "table":
-            passthrough.append(item)
-            continue
-        if item.type not in TEXT_TYPES or is_full_width(item, elements):
-            if item.y0 >= top - 12:
-                before_columns.append(item)
-            elif item.y1 <= bottom + 12:
-                after_columns.append(item)
-            else:
-                passthrough.append(item)
-            continue
-
-        distance_left = abs(item.x0 - left)
-        distance_right = abs(item.x0 - right)
-        if distance_left <= distance_right:
-            left_items.append(item)
-        else:
-            right_items.append(item)
-
-    def _by_position(item: Element) -> tuple[float, float, int]:
-        return (-item.y1, item.x0, item.index)
-
-    return (
-        sorted(before_columns, key=_by_position)
-        + sorted(left_items, key=_by_position)
-        + sorted(right_items, key=_by_position)
-        + sorted(passthrough, key=lambda item: item.index)
-        + sorted(after_columns, key=_by_position)
-    )
+    # Map annotations are completely excluded from body flow — they are
+    # map/diagram labels (single letters, city names) that have no value
+    # in the text extraction pipeline.  Future structured-block handling
+    # may capture them as Diagrams.
+    return result
 
 
-def detect_two_columns(elements: list[Element]) -> tuple[float, float] | None:
+def detect_n_columns(elements: list[Element]) -> list[float] | None:
+    """Detect N column centers via X-clustering of body-text elements.
+
+    Returns a sorted list of column X-centers when at least 2 columns are
+    confidently detected, or ``None`` for single-column / uncertain pages.
+    """
     candidates = [
         item
         for item in elements
@@ -965,20 +999,85 @@ def detect_two_columns(elements: list[Element]) -> tuple[float, float] | None:
     page_min = min(item.x0 for item in candidates)
     page_max = max(item.x1 for item in candidates)
     page_width = max(1.0, page_max - page_min)
+
     narrow = [item for item in candidates if item.width <= page_width * 0.62]
     if len(narrow) < 4:
         return None
 
-    clusters = _cluster_x([item.x0 for item in narrow], max(42.0, page_width * 0.18))
-    if len(clusters) != 2:
-        return None
-    if min(len(cluster) for cluster in clusters) < 2:
+    threshold = max(42.0, page_width * 0.18)
+    x_clusters = _cluster_x([item.x0 for item in narrow], threshold)
+    x_clusters = [c for c in x_clusters if len(c) >= 2]
+
+    if len(x_clusters) < 2:
         return None
 
-    centers = [median(cluster) for cluster in clusters]
-    if abs(centers[1] - centers[0]) < page_width * 0.28:
-        return None
-    return min(centers), max(centers)
+    centers = sorted([median(c) for c in x_clusters])
+
+    # Reject clusters that are too close to be distinct columns
+    min_gap = page_width * 0.15
+    for i in range(1, len(centers)):
+        if centers[i] - centers[i - 1] < min_gap:
+            return None
+
+    return centers
+
+
+def _order_xy_topological(elements: list[Element]) -> list[Element]:
+    """Topological sort by visual reading order (top→bottom, left→right)."""
+    def _key(el: Element) -> tuple:
+        if el.bbox:
+            return (-el.y1, el.x0, el.index)
+        return (0, 0, el.index)
+    return sorted(elements, key=_key)
+
+
+def _order_by_n_columns(
+    elements: list[Element],
+    columns: list[float],
+) -> list[Element]:
+    """Sort page elements into N columns, preserving zone boundaries.
+
+    Full-width elements (headings, tables, figures, captions) that span
+    across columns are placed **before** or **after** the column block
+    depending on their vertical position.
+    """
+    n = len(columns)
+    col_items: list[list[Element]] = [[] for _ in range(n)]
+    before_cols: list[Element] = []
+    after_cols: list[Element] = []
+    passthrough: list[Element] = []
+
+    bbox_els = [e for e in elements if e.bbox]
+    y_top = max(e.y0 for e in bbox_els) if bbox_els else 0.0
+    y_bottom = min(e.y1 for e in bbox_els) if bbox_els else 0.0
+
+    for item in elements:
+        if not item.bbox or item.type in ("table", "image"):
+            passthrough.append(item)
+            continue
+        if item.type not in TEXT_TYPES or is_full_width(item, elements):
+            if item.y0 >= y_top - 12:
+                before_cols.append(item)
+            elif item.y1 <= y_bottom + 12:
+                after_cols.append(item)
+            else:
+                passthrough.append(item)
+            continue
+
+        distances = [abs(item.x0 - col) for col in columns]
+        col_idx = distances.index(min(distances))
+        col_items[col_idx].append(item)
+
+    def _pos_key(el: Element) -> tuple:
+        return (-el.y1, el.x0, el.index)
+
+    result: list[Element] = []
+    result.extend(sorted(before_cols, key=_pos_key))
+    for items in col_items:
+        result.extend(sorted(items, key=_pos_key))
+    result.extend(sorted(passthrough, key=lambda item: item.index))
+    result.extend(sorted(after_cols, key=_pos_key))
+    return result
 
 
 # --- Drop-cap repair --------------------------------------------------------
