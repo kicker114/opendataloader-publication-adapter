@@ -15,8 +15,8 @@ from typing import Any
 TEXT_TYPES = {"paragraph", "heading", "list item", "caption", "text block", "image"}
 BODY_TYPES = {"paragraph", "text block"}
 BLOCK_TYPES = TEXT_TYPES | {"list", "table"}
-TERMINAL_RE = re.compile(r"""[.!?;:)"'\]\}]\s*$""")
-FOOTNOTE_DEF_RE = re.compile(r"^\s*(\d{1,3}|[*#†‡§‖¶])[\).:\]]?\s+(.+)$")
+TERMINAL_RE = re.compile(r"""[.!?;:)"'\]\}]\s*$|[。！？《》”）]""")
+FOOTNOTE_DEF_RE = re.compile(r"^\s*(\d{1,3}|[*#†‡§‖¶①②③])[\).:\]]?\s+(.+)$")
 DOT_ENCODED_RE = re.compile(r"\.[A-Za-z]")
 
 # --- Dot-encoding detection and fix -----------------------------------------
@@ -195,6 +195,28 @@ MAP_ANNOTATION_FONTS = frozenset({
     "NatGeoGrazzini-Bold",
     "NatGeoGrazzini-Italic",
     "NatGeoGrazzini-Light",
+    "NatGeoFritzHighway",
+    "NatGeoChamberlin",
+})
+
+
+CJK_BODY_FONTS = frozenset({
+    "FZLTHJW",
+    "Droid Sans Fallback",
+    "NotoSerif-Regular",
+    "Noto Sans CJK",
+    "Noto Serif CJK",
+    "Songti",
+    "Heiti",
+    "PingFang",
+    "Microsoft YaHei",
+    "Microsoft JhengHei",
+    "SimSun",
+    "SimHei",
+    "Source Han",
+    "Yuanti",
+    "Ming",
+    "Mincho",
 })
 
 
@@ -952,31 +974,102 @@ def order_page(elements: list[Element]) -> list[Element]:
 
     Pipeline:
       1. Separate map-annotation elements (font-based detection).
-      2. Attempt N-column detection via X-clustering.
-      3. If columns found : sort by column (left→right, each top→bottom).
-      4. If no columns    : XY topological sort (fallback).
-      5. Map annotations appended at the end for later structured-block
-         handling (they never interleave with body text).
+      2. Split page into vertical zones separated by full-width elements
+         (headings, tables, images, captions); each zone may be multi-column.
+      3. Within each zone attempt N-column detection; if columns found,
+         sort left→right top→bottom; otherwise XY topological sort.
     """
     body = [e for e in elements if not _is_map_annotation(e)]
 
     # When most elements are map annotations the remaining body pieces
     # are too sparse for reliable column detection — fall back to XY sort.
     map_ratio = 1.0 - len(body) / max(len(elements), 1)
-    if map_ratio < 0.6:
-        columns = detect_n_columns(body)
-    else:
-        columns = None
-    if columns and len(columns) >= 2:
-        result = _order_by_n_columns(body, columns)
-    else:
-        result = _order_xy_topological(body)
+    if map_ratio >= 0.6:
+        return _order_xy_topological(body)
 
-    # Map annotations are completely excluded from body flow — they are
-    # map/diagram labels (single letters, city names) that have no value
-    # in the text extraction pipeline.  Future structured-block handling
-    # may capture them as Diagrams.
+    zones = _split_page_zones(elements)
+    result: list[Element] = []
+    for zone_els in zones:
+        zone_body = [e for e in zone_els if not _is_map_annotation(e)]
+        if not zone_body:
+            continue
+        columns = detect_n_columns(zone_body)
+        if columns and len(columns) >= 2:
+            result.extend(_order_by_n_columns(zone_body, columns))
+        else:
+            result.extend(_order_xy_topological(zone_body))
     return result
+
+
+def _split_page_zones(
+    elements: list[Element],
+) -> list[list[Element]]:
+    """Split page elements into vertical reading zones.
+
+    A *zone boundary* is a full-width element (heading, table, image,
+    caption) or a Y gap >``min_zone_gap`` pt between consecutive elements.
+
+    This lets us handle mixed layouts (e.g. full-width heading →
+    2-column body → full-width figure → 2-column body) by treating
+    each band independently.
+    """
+    if not elements:
+        return []
+
+    sorted_by_y = sorted(elements, key=lambda e: (-e.y0 if e.bbox else 0, e.index))
+    zones: list[list[Element]] = []
+    current: list[Element] = []
+    min_zone_gap = 18.0  # pt
+
+    # Drop caps look like heading elements but are really paragraph
+    # starters — exclude oversized single-character headings.
+    def _is_probable_drop_cap(el: Element) -> bool:
+        return el.type == "heading" and len(el.content.strip()) == 1 and el.font_size is not None and el.font_size >= 18
+
+    for el in sorted_by_y:
+        is_boundary = (
+            (el.type == "heading" and not _is_probable_drop_cap(el))
+            or el.type in ("table", "image")
+            or (el.type == "caption" and el.bbox and is_full_width(el, elements))
+        )
+
+        if is_boundary and current:
+            zones.append(current)
+            current = []
+        current.append(el)
+
+        if is_boundary:
+            zones.append(current)
+            current = []
+
+    if current:
+        zones.append(current)
+
+    # If only one zone produced, try splitting by Y gap
+    if len(zones) <= 1:
+        zones = []
+        current = []
+        for el in sorted_by_y:
+            if current and el.bbox and current[-1].bbox:
+                prev_bottom = current[-1].y1
+                curr_top = el.y0
+                if curr_top - prev_bottom > min_zone_gap:
+                    # Gap large enough to be a zone boundary
+                    zone_is_body = any(
+                        e.type in BODY_TYPES for e in current
+                    )
+                    if zone_is_body:
+                        zones.append(current)
+                        current = []
+            current.append(el)
+        if current:
+            zones.append(current)
+
+    # If still only one zone, return the whole page as one zone
+    if len(zones) <= 1:
+        return [elements]
+
+    return zones
 
 
 def detect_n_columns(elements: list[Element]) -> list[float] | None:
@@ -1103,15 +1196,24 @@ def is_drop_cap(first: Element, second: Element) -> bool:
         return False
     if first.type not in TEXT_TYPES or second.type not in BODY_TYPES:
         return False
-    if len(first.content.strip()) != 1 or not first.content.strip().isalpha():
-        return False
     if not first.font_size or not second.font_size:
         return False
     if first.font_size < second.font_size * 1.8:
         return False
-    if first.x0 > second.x0 + 8:
+    if first.x0 > second.x0 + 12:
         return False
-    return vertical_overlap(first.bbox, second.bbox) > 0
+    # Latin drop cap: single character, tightly overlapped
+    if first.content.strip().isalpha():
+        if len(first.content.strip()) == 1:
+            return vertical_overlap(first.bbox, second.bbox) > 0
+        return False
+    # CJK drop cap: single CJK character, may not have vertical overlap
+    if len(first.content.strip()) == 1:
+        # CJK drop caps can float above the paragraph without overlap
+        # Accept if the drop cap bottom is within 30px of the body top
+        if first.y1 >= second.y0 - 30:
+            return True
+    return False
 
 
 # --- Rendering ---------------------------------------------------------------
@@ -1399,13 +1501,33 @@ def should_merge_cross_page(previous: Element, current: Element) -> bool:
         return False
     if previous.font_size and current.font_size and abs(previous.font_size - current.font_size) > 2.5:
         return False
+    # Relax font-match for CJK vs Latin: paragraphs can switch between
+    # a CJK font and a Latin font mid-flow (the PDF engine uses different
+    # font faces for CJK and Latin glyphs in the same paragraph).
     if previous.font and current.font and previous.font != current.font:
-        return False
+        prev_is_cjk = _is_cjk_font(previous)
+        curr_is_cjk = _is_cjk_font(current)
+        if not (prev_is_cjk != curr_is_cjk and _same_body_font_ratio(previous.font_size, current.font_size)):
+            return False
     if previous.bbox and current.bbox:
         width_base = max(previous.width, current.width, 1.0)
         if abs(previous.width - current.width) / width_base > 0.28:
             return False
     return True
+
+
+def _is_cjk_font(element: Element) -> bool:
+    if not element.font:
+        return False
+    return any(cjk_font in element.font for cjk_font in CJK_BODY_FONTS)
+
+
+def _same_body_font_ratio(a: float | None, b: float | None) -> bool:
+    """Check if two font sizes are within a reasonable ratio (CJK vs Latin body mix)."""
+    if not a or not b:
+        return True
+    ratio = max(a, b) / min(a, b)
+    return ratio < 1.25
 
 
 def render_table(raw: dict[str, Any]) -> str:
