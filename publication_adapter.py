@@ -383,13 +383,21 @@ def adapt(
     # Pre-compute running-header indices (uses original ordering by page)
     running_header_indices = _find_running_header_indices(elements)
 
-    ordered = order_elements(elements)
+    # Filter map annotations so they don't block drop-cap pairing
+    body = [e for e in elements if not _is_map_annotation(e)]
+
+    # Repair drop caps BEFORE ordering so that the merged element
+    # (first letter + rest of paragraph) has the correct bbox and
+    # can be properly positioned in the column flow.
+    repaired = repair_drop_caps(body)
+
+    ordered = order_elements(repaired)
     if detachable_blocks:
         ordered, _ = remove_page_furniture(ordered, detachable_rules, running_header_indices)
         ordered, structured = separate_structured_blocks(ordered, detachable_rules)
     else:
         structured = []
-    repaired = repair_drop_caps(ordered)
+    repaired = ordered
     if footnote_pairing:
         repaired, footnotes = pair_footnotes(repaired, residual_footnotes=detachable_blocks)
     else:
@@ -885,6 +893,16 @@ def is_page_furniture(element: Element, elements: list[Element], rules: Detachab
         return False
     if not is_page_top(element, elements, rules):
         return False
+    # Catch page-top decorative headers by font signature
+    # (Didot-HTF-L06-Light at ~8-9pt is the running header font
+    # used throughout the Sotheby's Wine book).
+    if (
+        element.font
+        and any(f in element.font for f in ("Didot-HTF-L06-Light", "Didot-HTF-L06-Light", "WhitneyCondensed-Book"))
+        and element.font_size is not None
+        and 6 < element.font_size < 10
+    ):
+        return True
     if not looks_like_running_header(text):
         return False
     body_size = page_body_font_size(element.page, elements)
@@ -906,6 +924,47 @@ def is_insert_block(element: Element, elements: list[Element], rules: Detachable
     if body_size and element.font_size and element.font_size >= body_size * rules.small_font_ratio:
         return False
     return True
+
+
+# --- Mid-page column-insert detection ---------------------------------------
+
+
+_COLUMN_INSERT_YEARS_RE = re.compile(
+    r"(?:\b(?:19|20)\d{2}s?\b(?:[–—]|$))"
+    r"|(?:^RECENT\s)"
+    r"|(?:\b(?:19|20)\d{2}\s+The\s)"
+)
+_MIN_INSERT_CHARS = 400
+
+
+def _is_column_insert(element: Element, elements: list[Element]) -> bool:
+    """Detect mid-page inserts / sidebars that break the column flow.
+
+    These are text blocks that sit within a column (not full-width) but
+    are structurally separate from the surrounding narrative — e.g. a
+    vintage-year table, a data summary, or a sidebar list.
+
+    Detection heuristics (any one triggers):
+      - Element type is ``"text block"`` (not ``"paragraph"``) AND has
+        no font metadata (opendataloader's signal for an irregular block)
+      - Content contains year-range patterns (``2018 The proverbial``)
+        AND is longer than ``_MIN_INSERT_CHARS``
+    """
+    if not element.bbox:
+        return False
+    text = normalize_text(element.content)
+    if not text or len(text) < 80:
+        return False
+
+    # Signal 1: type == "text block" with no font metadata
+    if element.type == "text block" and element.font is None and element.font_size is None:
+        return len(text) >= _MIN_INSERT_CHARS
+
+    # Signal 2: year-pattern content that looks like a data table / sidebar
+    if len(text) >= _MIN_INSERT_CHARS and _COLUMN_INSERT_YEARS_RE.search(text):
+        return True
+
+    return False
 
 
 def looks_like_running_header(text: str) -> bool:
@@ -974,12 +1033,14 @@ def order_page(elements: list[Element]) -> list[Element]:
 
     Pipeline:
       1. Remove map-annotation elements (font-based).
-      2. Split page into horizontal bands (``_split_page_bands``).
-      3. Within each band, infer the column grid (``_detect_grid``).
-      4. If grid found → sort by column then top→bottom.
-      5. If no grid   → XY topological sort.
-      6. Independent blocks (sidebars, panels) detected and appended
+      2. Remove column inserts (``_is_column_insert``) → appended at page end.
+      3. Split remaining elements into horizontal bands.
+      4. Within each band, infer the column grid (``_detect_grid``).
+      5. If grid found → sort by column then top→bottom.
+      6. If no grid   → XY topological sort.
+      7. Independent blocks (sidebars, panels) detected and appended
          after the main text-flow of each band.
+      8. Column inserts appended at the very end of the page.
     """
     body = [e for e in elements if not _is_map_annotation(e)]
 
@@ -988,7 +1049,16 @@ def order_page(elements: list[Element]) -> list[Element]:
     if map_ratio >= 0.6:
         return _order_xy_topological(body)
 
-    bands = _split_page_bands(body)
+    # Separate column inserts (sidebars, data tables) from the main flow
+    inserts: list[Element] = []
+    main_body: list[Element] = []
+    for el in body:
+        if _is_column_insert(el, body):
+            inserts.append(el)
+        else:
+            main_body.append(el)
+
+    bands = _split_page_bands(main_body)
     result: list[Element] = []
 
     for band_els in bands:
@@ -1000,9 +1070,7 @@ def order_page(elements: list[Element]) -> list[Element]:
         if grid:
             ordered_main, independent = _order_by_grid(band_body, grid)
             result.extend(ordered_main)
-            # Independent blocks (sidebars, figure panels) after main text
             if independent:
-                # Sort independent blocks within the band
                 indep_sorted = sorted(
                     independent,
                     key=lambda e: (-e.y0 if e.bbox else 0, e.x0 if e.bbox else 0, e.index),
@@ -1010,6 +1078,14 @@ def order_page(elements: list[Element]) -> list[Element]:
                 result.extend(indep_sorted)
         else:
             result.extend(_order_xy_topological(band_body))
+
+    # Append column inserts at the page end, sorted top→bottom
+    if inserts:
+        inserts_sorted = sorted(
+            inserts,
+            key=lambda e: (-e.y0 if e.bbox else 0, e.x0 if e.bbox else 0, e.index),
+        )
+        result.extend(inserts_sorted)
 
     return result
 
@@ -1045,6 +1121,39 @@ class _ColumnGrid:
         distances = [(abs(cx - c), i) for i, c in enumerate(self.centers)]
         return min(distances, key=lambda p: p[0])[1]
 
+    def best_column_for_bbox(
+        self, x0: float, x1: float
+    ) -> tuple[int | None, float]:
+        """Return (col_index, overlap_ratio) of the column that has the
+        most X-overlap with the given bbox.
+
+        Uses overlap rather than center-distance so that centered
+        display elements (e.g. 'Soil' spanning x=297-360) are not
+        mis-assigned to the adjacent column.
+        """
+        best_idx: int | None = None
+        best_overlap = 0.0
+        n = self.n
+        # Compute column boundaries: midpoints between centers,
+        # with edges at self.x0 / self.x1
+        boundaries = [self.x0]
+        for i in range(n - 1):
+            boundaries.append((self.centers[i] + self.centers[i + 1]) / 2.0)
+        boundaries.append(self.x1)
+        el_w = max(x1 - x0, 1.0)
+
+        for i in range(n):
+            col_left = boundaries[i]
+            col_right = boundaries[i + 1]
+            overlap = max(0.0, min(x1, col_right) - max(x0, col_left))
+            if overlap > best_overlap:
+                best_overlap = overlap
+                best_idx = i
+
+        if best_idx is not None:
+            return best_idx, best_overlap / el_w
+        return 0, 0.0
+
 
 def _detect_grid(elements: list[Element]) -> _ColumnGrid | None:
     """Detect column grid by scanning for vertical gutters (empty X-bands).
@@ -1072,16 +1181,55 @@ def _detect_grid(elements: list[Element]) -> _ColumnGrid | None:
     if len(candidates) < 4:
         return None
 
-    page_x0 = min(item.x0 for item in candidates)
-    page_x1 = max(item.x1 for item in candidates)
+    # ── Robust page extents ────────────────────────────────────────
+    # Running headers / margin notes inflate page_x1 and break the
+    # narrow-element threshold.  Use percentile trimming on the
+    # candidates' X-range to get a page-body width (15 % / 85 % so
+    # that even with ~10 elements a single outlier is excluded).
+    x0s = sorted(item.x0 for item in candidates)
+    x1s = sorted(item.x1 for item in candidates)
+    n_c = len(candidates)
+    lo_idx = max(0, min(n_c - 1, int(n_c * 0.15)))
+    hi_idx = max(0, min(n_c - 1, int(n_c * 0.85)))
+    page_x0 = max(0.0, x0s[lo_idx])
+    page_x1 = max(page_x0 + 20.0, x1s[hi_idx])
     page_width = max(1.0, page_x1 - page_x0)
 
-    # Build X-occupancy mask at ~2pt resolution
+    # ── Build occupancy histogram ──────────────────────────────────
+    # Use *narrow* body-text elements only (width < 62 % of page,
+    # width >= 60 pt, font-size not grossly larger than body).
+    # This excludes: full-width paragraphs (span columns), very short
+    # subheadings/labels (bridge gutters), and display headings
+    # ("Soil" at 38 pt crosses between columns).
+    body_font = median(
+        [item.font_size for item in candidates if item.font_size]
+    ) if candidates else 10.0
+    useful_candidates = [
+        item for item in candidates
+        if item.width <= page_width * 0.62
+        and item.width >= 60.0
+        and item.font_size is not None
+        and item.font_size <= body_font * 2.2
+    ]
+    if len(useful_candidates) < 4:
+        useful_candidates = [
+            item for item in candidates
+            if item.width <= page_width * 0.62
+            and item.font_size is not None
+            and item.font_size <= body_font * 2.2
+        ]
+    if len(useful_candidates) < 4:
+        useful_candidates = [
+            item for item in candidates if item.width <= page_width * 0.62
+        ]
+    if len(useful_candidates) < 4:
+        useful_candidates = candidates
+
     BIN_SIZE = 2.0
     nbins = int(page_width / BIN_SIZE) + 1
     occupancy = [0.0] * nbins
 
-    for item in candidates:
+    for item in useful_candidates:
         left = max(0, int((item.x0 - page_x0) / BIN_SIZE))
         right = min(nbins - 1, int((item.x1 - page_x0) / BIN_SIZE))
         for b in range(left, right + 1):
@@ -1162,7 +1310,7 @@ def _split_page_bands(elements: list[Element]) -> list[list[Element]]:
 
     A *band boundary* is one of:
       - A heading (except probable drop-caps)
-      - A table or image
+      - A table
       - A caption that spans the page width
       - A Y gap > 18pt between consecutive body-text items
 
@@ -1184,11 +1332,19 @@ def _split_page_bands(elements: list[Element]) -> list[list[Element]]:
         # Drop cap (single oversized char) is NOT a heading boundary
         if len(el.content.strip()) == 1 and el.font_size is not None and el.font_size >= 18:
             return False
-        # Very large display heads that visually start a new section
-        return True
+        # Only h1-h3 break bands — h4/h5/h6 subheadings stay embedded
+        # in the column flow (common in DK/encyclopedia layouts).
+        raw_level = el.raw.get("heading level")
+        if raw_level is not None:
+            return int(raw_level) <= 3
+        # Without metadata, use font-size heuristic
+        body_median = median_body_font_size([el]) or 10.0
+        return el.font_size is not None and el.font_size >= body_median * 1.4
 
     for el in sorted_y:
-        is_boundary = _is_real_heading(el) or el.type in ("table", "image")
+        # Images stay in their band — they are NOT band boundaries so that
+        # figure-zone logic can group them with nearby captions.
+        is_boundary = _is_real_heading(el) or el.type in ("table",)
 
         if is_boundary and current:
             bands.append(current)
@@ -1245,44 +1401,66 @@ def _order_by_grid(
 
     avg_col_w = (grid.x1 - grid.x0) / n if n > 0 else 100.0
     bbox_items = [e for e in elements if e.bbox]
+
+    def _straddles_gutter(el: Element) -> bool:
+        """True when the element crosses a gutter."""
+        el_x0, el_x1 = el.x0, el.x1
+        for gx0, gx1 in grid.gutters:
+            if el_x0 < gx0 and el_x1 > gx1:
+                return True
+            overlap = max(0.0, min(el_x1, gx1) - max(el_x0, gx0))
+            if overlap > el.width * 0.3:
+                return True
+        return False
+
+    # Compute band Y-range from all elements
     band_top = max(e.y0 for e in bbox_items) if bbox_items else 0.0
     band_bot = min(e.y1 for e in bbox_items) if bbox_items else 0.0
+    band_mid = (band_top + band_bot) / 2.0 if bbox_items else 0.0
 
     for item in elements:
         if not item.bbox or item.type in ("table", "image"):
             passthrough.append(item)
             continue
 
-        # Full-width → before or after the column block
+        # Full-width → before or after the column block based on
+        # whether the element sits in the upper or lower half of
+        # the band. (Uses midpoint to avoid false negatives from
+        # running headers at the extreme band top.)
         if is_full_width(item, elements):
-            if item.y0 >= band_top - 12:
+            if item.y0 >= band_mid:
                 before_main.append(item)
-            elif item.y1 <= band_bot + 12:
-                after_main.append(item)
             else:
-                passthrough.append(item)
+                after_main.append(item)
+            continue
+
+        # Gutter-straddling element: spans across a gutter (e.g.
+        # a centered display heading).  Treat like full-width.
+        if grid.gutters and _straddles_gutter(item):
+            if item.y0 >= band_mid:
+                before_main.append(item)
+            else:
+                after_main.append(item)
             continue
 
         # Detect independent block: narrower than 55% of a column
-        # AND its X center is ≥15pt from the nearest column center
-        item_cx = (item.x0 + item.x1) / 2.0
-        col_idx = grid.column_for_x(item_cx)
-        if col_idx is not None:
-            col_cx = grid.centers[col_idx]
-            x_offset = abs(item_cx - col_cx)
-        else:
-            x_offset = avg_col_w / 2.0
+        # AND sits mostly in a gutter (little overlap with any column).
+        # Captions and list items are NEVER independent —
+        # they belong in the flow with their surrounding text.
+        col_idx, overlap_ratio = grid.best_column_for_bbox(item.x0, item.x1)
+        if col_idx is None:
+            col_idx = 0
 
-        if item.width < avg_col_w * 0.55 and x_offset > 8.0:
+        if (
+            item.type not in ("caption", "list item")
+            and item.width < avg_col_w * 0.55
+            and overlap_ratio < 0.2
+        ):
             independent.append(item)
             continue
 
-        # Assign to nearest column
-        if col_idx is not None:
-            col_main[col_idx].append(item)
-        else:
-            # Off-grid element → XY sort into the flow
-            col_main[0].append(item)
+        # Assign to best-overlap column
+        col_main[col_idx].append(item)
 
     def _pos_key(el: Element) -> tuple:
         return (-el.y1, el.x0, el.index)
@@ -1291,7 +1469,8 @@ def _order_by_grid(
     main_flow.extend(sorted(before_main, key=_pos_key))
     for c in col_main:
         main_flow.extend(sorted(c, key=_pos_key))
-    main_flow.extend(sorted(passthrough, key=lambda e: e.index))
+    # Sort passthrough by visual position, not index
+    main_flow.extend(sorted(passthrough, key=_pos_key))
     main_flow.extend(sorted(after_main, key=_pos_key))
 
     return main_flow, independent
@@ -1311,16 +1490,42 @@ def _order_xy_topological(elements: list[Element]) -> list[Element]:
 
 def repair_drop_caps(elements: list[Element]) -> list[Element]:
     repaired: list[Element] = []
-    i = 0
-    while i < len(elements):
-        current = elements[i]
-        nxt = elements[i + 1] if i + 1 < len(elements) else None
-        if nxt and is_drop_cap(current, nxt):
-            repaired.append(replace(nxt, content=join_drop_cap(current.content, nxt.content)))
-            i += 2
+    skip_indices: set[int] = set()
+    for idx, current in enumerate(elements):
+        if current.index in skip_indices:
             continue
-        repaired.append(current)
-        i += 1
+        # Check if this looks like a drop cap candidate
+        if not current.bbox or current.type not in TEXT_TYPES:
+            repaired.append(current)
+            continue
+        if len(current.content.strip()) != 1:
+            repaired.append(current)
+            continue
+        # Scan forward past non-body elements to find the body paragraph
+        # this drop cap belongs to (intervening map annotations break
+        # simple adjacency).
+        matched = False
+        scan_limit = min(idx + 15, len(elements))
+        for j in range(idx + 1, scan_limit):
+            candidate = elements[j]
+            if candidate.page != current.page:
+                break
+            if candidate.type in ("heading", "table", "image"):
+                break
+            if candidate.type not in BODY_TYPES:
+                continue
+            if candidate.index in skip_indices:
+                continue
+            if is_drop_cap(current, candidate):
+                merged = replace(candidate, content=join_drop_cap(current.content, candidate.content))
+                repaired.append(merged)
+                skip_indices.add(candidate.index)
+                matched = True
+                break
+            # Found body text but not a drop cap match — keep scanning
+            # (e.g. "I" should match "n terms", not "Liebfraumilch")
+        if not matched:
+            repaired.append(current)
     return repaired
 
 
@@ -1334,6 +1539,10 @@ def is_drop_cap(first: Element, second: Element) -> bool:
     if first.font_size < second.font_size * 1.8:
         return False
     if first.x0 > second.x0 + 12:
+        return False
+    # The body text must start close to the drop cap's right edge
+    # (same-column adjacency, not cross-column).
+    if second.x0 - first.x1 > 60:
         return False
     # Latin drop cap: single character, tightly overlapped
     if first.content.strip().isalpha():
@@ -1360,11 +1569,26 @@ def render_blocks(elements: list[Element]) -> list[str]:
         rendered = render_element(element, body_median)
         if not rendered:
             continue
-        if previous and should_merge_cross_page(previous, element) and blocks:
-            blocks[-1] = merge_text(blocks[-1], rendered)
+
+        # Try splitting merged glossary entries within a single paragraph
+        if element.type in BODY_TYPES:
+            glossary_parts = _split_glossary_entries(rendered)
         else:
-            blocks.append(rendered)
-        previous = replace(element, content=rendered)
+            glossary_parts = []
+
+        if glossary_parts:
+            for part in glossary_parts:
+                if previous and should_merge_cross_page(previous, element) and blocks:
+                    blocks[-1] = merge_text(blocks[-1], part)
+                else:
+                    blocks.append(part)
+                previous = replace(element, content=part)
+        else:
+            if previous and should_merge_cross_page(previous, element) and blocks:
+                blocks[-1] = merge_text(blocks[-1], rendered)
+            else:
+                blocks.append(rendered)
+            previous = replace(element, content=rendered)
     return blocks
 
 
@@ -1407,12 +1631,20 @@ def render_element(element: Element, body_median: float | None = None) -> str:
 
 
 def is_structured_caption(element: Element, page_elements: list[Element]) -> bool:
-    if element.type not in ("caption", "image") or not element.bbox:
+    if element.type not in ("caption",) or not element.bbox:
         return False
     text = normalize_text(element.content)
     if not text:
         return False
-    if not re.match(r"^(table|figure|fig\.|chart|graph|图|表)\b|^(table|figure|fig\.|chart|graph|图|表)\s*[:.]?", text, re.I):
+    # Match: Table 1. / Figure 2-3 / Fig. 4 / 图 1 / 表 1 /
+    #        照片 / 插图 / 示意图 / 表格
+    if not re.match(
+        r"^("
+        r"table|figure|fig\.|chart|graph|diagram|photo|image|illustration|"
+        r"图|表|照片|插图|示意图|图表|插画|图示"
+        r")\b",
+        text, re.I,
+    ):
         return False
     return any(item.type in ("table", "image") and item.page == element.page for item in page_elements)
 
@@ -1427,7 +1659,7 @@ def is_structured_figure_anchor(element: Element) -> bool:
         return False
     if element.font_size and element.font_size > 10.5:
         return False
-    return bool(re.match(r"^(figure|fig\.|chart|graph|diagram|图)\b", text, re.I))
+    return bool(re.match(r"^(figure|fig\.|chart|graph|diagram|图|图表|示意图|插画|图示|照片|插图)\b", text, re.I))
 
 
 def structured_diagram_fragments(
@@ -1462,13 +1694,25 @@ def structured_diagram_fragments(
 def looks_like_diagram_fragment(text: str) -> bool:
     if not text:
         return False
+    # Captions / labels with typical endings → NOT diagram fragments
     if re.search(r"[.!?;:]\s*$", text):
         return False
+    # Explicit figure/table/chart references → NOT fragments
+    if re.match(r"^(figure|fig\.|table|chart|graph|diagram|photo|image|illustration|"
+                r"图|表|照片|插图|示意图)\b", text, re.I):
+        return False
+    # Pure digits
     if re.fullmatch(r"[\d\s,]+", text):
         return True
-    if re.fullmatch(r"[A-Za-z][A-Za-z0-9()/%\-]{0,40}", text):
+    # Single-word fragment
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9()/%\-]{0,20}", text):
         return True
+    # Very short labels (≤4 words) — but NOT when it looks like a sentence fragment
     if len(text.split()) <= 4 and len(text) <= 40:
+        # Exclude text that starts with a capital letter followed by more words
+        # (likely a real sentence, not a map label)
+        if re.match(r"^[A-Z][a-z]{3,}\s+", text):
+            return False
         return True
     return False
 
@@ -1506,12 +1750,16 @@ def structured_caption_fragments(
 
 
 def looks_like_residual_caption(text: str) -> bool:
-    if re.match(r"^(figure|fig\.|table|chart|graph|diagram|photo|image|illustration)\b", text, re.I):
+    if re.match(r"^(figure|fig\.|table|chart|graph|diagram|photo|image|illustration|"
+                r"图|表|照片|插图|示意图|插画|图示)\b", text, re.I):
         return True
     words = text.split()
     if len(text) <= 120 and len(words) <= 16:
         if re.search(r"\d", text):
-            return True
+            # Require at least 2 digits (e.g. "Figure 12", "1950 to 2000")
+            # OR the text ends without terminal punctuation (typical label style)
+            if len(re.findall(r"\d+", text)) >= 2 or not TERMINAL_RE.search(text):
+                return True
         if not TERMINAL_RE.search(text):
             return True
     return False
@@ -1742,6 +1990,48 @@ def _content(raw: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
+# --- Glossary-entry splitting -----------------------------------------------
+
+
+# Pattern: sentence boundary followed by a capitalized word + lowercase word +
+# another capitalized word (glossary term pattern, not regular text).
+# The lookahead ensures the split point excludes the delimiter.
+_GLOSSARY_SPLIT_RE = re.compile(
+    r'[.!?;:]["""\'\)\]' "”’" r']?\s+'
+    r'(?='
+    r'[A-ZÀ-ÿ][a-zà-ÿ]*[\wÀ-ÿ-]*\s+'
+    r'(?:'
+    r'[a-zà-ÿ]+\s+[A-ZÀ-ÿ]'  # . Term lower-case Capitalized  (two-word term)
+    r'|[A-ZÀ-ÿ]\s+[a-zà-ÿ]+'  # . SingleTerm A word  (one-word term, "Arkose A")
+    r'))'
+)
+
+
+def _split_glossary_entries(text: str) -> list[str]:
+    """Split a paragraph that contains multiple glossary/encyclopedia entries.
+
+    In DK-style layouts, adjacent glossary entries (e.g. "Arène A coarse
+    sand. Argillaceous soils This term...") are often extracted as a
+    single text block.  This heuristic splits at sentence boundaries
+    where the next sentence has the pattern ``. Term-word lower-case-word
+    Capitalized-start`` — the second capitalized word is the description
+    start, distinguishing glossary boundaries from regular sentences.
+    """
+    parts: list[str] = []
+    start = 0
+    for match in _GLOSSARY_SPLIT_RE.finditer(text):
+        boundary = match.start()
+        if boundary > start:
+            parts.append(text[start:boundary].strip())
+        # Skip the period+space; start the new entry at the capitalized word
+        start = match.end()
+    if start < len(text):
+        remaining = text[start:].strip()
+        if remaining:
+            parts.append(remaining)
+    return parts if len(parts) > 1 else []
+
+
 def normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
@@ -1764,8 +2054,15 @@ def is_full_width(item: Element, elements: list[Element]) -> bool:
     boxes = [element.bbox for element in elements if element.bbox]
     if not boxes:
         return False
-    page_width = max(box[2] for box in boxes) - min(box[0] for box in boxes)
-    return item.width >= page_width * 0.55
+    # Robust page-body width: exclude margin outliers (running headers)
+    # via percentile trim, so full-span elements are correctly detected.
+    x0s = sorted(b[0] for b in boxes)
+    x1s = sorted(b[2] for b in boxes)
+    n = len(x0s)
+    lo_idx = max(0, n * 15 // 100)  # 15th percentile
+    hi_idx = min(n - 1, n * 85 // 100)  # 85th percentile
+    body_w = max(1.0, x1s[hi_idx] - x0s[lo_idx])
+    return item.width >= body_w * 0.55
 
 
 def vertical_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
