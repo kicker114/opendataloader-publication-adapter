@@ -954,7 +954,7 @@ def is_page_bottom(element: Element, elements: list[Element]) -> bool:
     return element.y1 <= page_bottom + page_height * 0.15
 
 
-# --- Ordering ----------------------------------------------------------------
+# --- Ordering: spatial grid inference ---------------------------------------
 
 
 def order_elements(elements: list[Element]) -> list[Element]:
@@ -973,146 +973,328 @@ def order_page(elements: list[Element]) -> list[Element]:
     """Order elements on a single page into visual reading order.
 
     Pipeline:
-      1. Separate map-annotation elements (font-based detection).
-      2. Split page into vertical zones separated by full-width elements
-         (headings, tables, images, captions); each zone may be multi-column.
-      3. Within each zone attempt N-column detection; if columns found,
-         sort left→right top→bottom; otherwise XY topological sort.
+      1. Remove map-annotation elements (font-based).
+      2. Split page into horizontal bands (``_split_page_bands``).
+      3. Within each band, infer the column grid (``_detect_grid``).
+      4. If grid found → sort by column then top→bottom.
+      5. If no grid   → XY topological sort.
+      6. Independent blocks (sidebars, panels) detected and appended
+         after the main text-flow of each band.
     """
     body = [e for e in elements if not _is_map_annotation(e)]
 
-    # When most elements are map annotations the remaining body pieces
-    # are too sparse for reliable column detection — fall back to XY sort.
+    # Map-heavy pages → XY sort
     map_ratio = 1.0 - len(body) / max(len(elements), 1)
     if map_ratio >= 0.6:
         return _order_xy_topological(body)
 
-    zones = _split_page_zones(elements)
+    bands = _split_page_bands(body)
     result: list[Element] = []
-    for zone_els in zones:
-        zone_body = [e for e in zone_els if not _is_map_annotation(e)]
-        if not zone_body:
+
+    for band_els in bands:
+        band_body = [e for e in band_els if not _is_map_annotation(e)]
+        if not band_body:
             continue
-        columns = detect_n_columns(zone_body)
-        if columns and len(columns) >= 2:
-            result.extend(_order_by_n_columns(zone_body, columns))
+
+        grid = _detect_grid(band_body)
+        if grid:
+            ordered_main, independent = _order_by_grid(band_body, grid)
+            result.extend(ordered_main)
+            # Independent blocks (sidebars, figure panels) after main text
+            if independent:
+                # Sort independent blocks within the band
+                indep_sorted = sorted(
+                    independent,
+                    key=lambda e: (-e.y0 if e.bbox else 0, e.x0 if e.bbox else 0, e.index),
+                )
+                result.extend(indep_sorted)
         else:
-            result.extend(_order_xy_topological(zone_body))
+            result.extend(_order_xy_topological(band_body))
+
     return result
 
 
-def _split_page_zones(
-    elements: list[Element],
-) -> list[list[Element]]:
-    """Split page elements into vertical reading zones.
-
-    A *zone boundary* is a full-width element (heading, table, image,
-    caption) or a Y gap >``min_zone_gap`` pt between consecutive elements.
-
-    This lets us handle mixed layouts (e.g. full-width heading →
-    2-column body → full-width figure → 2-column body) by treating
-    each band independently.
-    """
-    if not elements:
-        return []
-
-    sorted_by_y = sorted(elements, key=lambda e: (-e.y0 if e.bbox else 0, e.index))
-    zones: list[list[Element]] = []
-    current: list[Element] = []
-    min_zone_gap = 18.0  # pt
-
-    # Drop caps look like heading elements but are really paragraph
-    # starters — exclude oversized single-character headings.
-    def _is_probable_drop_cap(el: Element) -> bool:
-        return el.type == "heading" and len(el.content.strip()) == 1 and el.font_size is not None and el.font_size >= 18
-
-    for el in sorted_by_y:
-        is_boundary = (
-            (el.type == "heading" and not _is_probable_drop_cap(el))
-            or el.type in ("table", "image")
-            or (el.type == "caption" and el.bbox and is_full_width(el, elements))
-        )
-
-        if is_boundary and current:
-            zones.append(current)
-            current = []
-        current.append(el)
-
-        if is_boundary:
-            zones.append(current)
-            current = []
-
-    if current:
-        zones.append(current)
-
-    # If only one zone produced, try splitting by Y gap
-    if len(zones) <= 1:
-        zones = []
-        current = []
-        for el in sorted_by_y:
-            if current and el.bbox and current[-1].bbox:
-                prev_bottom = current[-1].y1
-                curr_top = el.y0
-                if curr_top - prev_bottom > min_zone_gap:
-                    # Gap large enough to be a zone boundary
-                    zone_is_body = any(
-                        e.type in BODY_TYPES for e in current
-                    )
-                    if zone_is_body:
-                        zones.append(current)
-                        current = []
-            current.append(el)
-        if current:
-            zones.append(current)
-
-    # If still only one zone, return the whole page as one zone
-    if len(zones) <= 1:
-        return [elements]
-
-    return zones
+# --- Grid detection via vertical-gutter scanning ----------------------------
 
 
-def detect_n_columns(elements: list[Element]) -> list[float] | None:
-    """Detect N column centers via X-clustering of body-text elements.
+class _ColumnGrid:
+    """Describes an inferred column grid on the page (or page band)."""
 
-    Returns a sorted list of column X-centers when at least 2 columns are
-    confidently detected, or ``None`` for single-column / uncertain pages.
+    __slots__ = ("x0", "x1", "centers", "gutters")
+
+    def __init__(
+        self,
+        x0: float,                     # left edge of the grid
+        x1: float,                     # right edge
+        centers: list[float],          # N column X-centers
+        gutters: list[tuple[float, float]],  # (x0, x1) of each gutter
+    ) -> None:
+        self.x0 = x0
+        self.x1 = x1
+        self.centers = centers
+        self.gutters = gutters
+
+    @property
+    def n(self) -> int:
+        return len(self.centers)
+
+    def column_for_x(self, cx: float) -> int | None:
+        """Return the column index (0-based) that *cx* falls into."""
+        if self.n == 0:
+            return None
+        distances = [(abs(cx - c), i) for i, c in enumerate(self.centers)]
+        return min(distances, key=lambda p: p[0])[1]
+
+
+def _detect_grid(elements: list[Element]) -> _ColumnGrid | None:
+    """Detect column grid by scanning for vertical gutters (empty X-bands).
+
+    How it works:
+      1. Build an X-occupancy histogram from all body-text bboxes.
+      2. Find zero-occupancy bins that are wide enough → gutters.
+      3. The bands between gutters → columns.
+      4. Returns ``None`` when only one column is found or the grid is
+         unreliable (too few elements, inconsistent column widths).
+
+    This is *significantly* more robust than X-clustering element start
+    positions, especially for DK-style layouts where a sidebar or figure
+    label may start at an arbitrary X position that does not align with
+    any column grid.
     """
     candidates = [
         item
         for item in elements
         if item.bbox
         and item.type in BODY_TYPES
-        and len(item.content.strip()) >= 20
-        and item.width >= 40
+        and item.font_size
+        and item.font_size >= 6.5
     ]
     if len(candidates) < 4:
         return None
 
-    page_min = min(item.x0 for item in candidates)
-    page_max = max(item.x1 for item in candidates)
-    page_width = max(1.0, page_max - page_min)
+    page_x0 = min(item.x0 for item in candidates)
+    page_x1 = max(item.x1 for item in candidates)
+    page_width = max(1.0, page_x1 - page_x0)
 
-    narrow = [item for item in candidates if item.width <= page_width * 0.62]
-    if len(narrow) < 4:
+    # Build X-occupancy mask at ~2pt resolution
+    BIN_SIZE = 2.0
+    nbins = int(page_width / BIN_SIZE) + 1
+    occupancy = [0.0] * nbins
+
+    for item in candidates:
+        left = max(0, int((item.x0 - page_x0) / BIN_SIZE))
+        right = min(nbins - 1, int((item.x1 - page_x0) / BIN_SIZE))
+        for b in range(left, right + 1):
+            occupancy[b] += 1.0
+
+    # Find gutter candidates: consecutive bins with occupancy == 0
+    min_gutter_width = BIN_SIZE * 3  # ~6pt — any narrower isn't a real gutter
+    min_column_width = page_width * 0.08  # ~8% of page — narrower isn't real
+
+    in_gutter = False
+    gutters: list[tuple[float, float]] = []
+    gutter_start = 0
+    for b in range(nbins):
+        if occupancy[b] == 0:
+            if not in_gutter:
+                in_gutter = True
+                gutter_start = b
+        else:
+            if in_gutter:
+                g_width = (b - gutter_start) * BIN_SIZE
+                if g_width >= min_gutter_width:
+                    gx0 = page_x0 + gutter_start * BIN_SIZE
+                    gx1 = page_x0 + b * BIN_SIZE
+                    gutters.append((gx0, gx1))
+                in_gutter = False
+
+    if in_gutter:
+        g_width = (nbins - gutter_start) * BIN_SIZE
+        if g_width >= min_gutter_width:
+            gx0 = page_x0 + gutter_start * BIN_SIZE
+            gutters.append((gx0, page_x1))
+
+    # Filter gutters at page edges — only interior gutters count
+    interior_gutters = [
+        g for g in gutters if g[0] > page_x0 + 5 and g[1] < page_x1 - 5
+    ]
+
+    # Build columns from bands between gutters
+    boundaries = [page_x0]
+    for g in interior_gutters:
+        boundaries.append(g[0])
+        boundaries.append(g[1])
+    boundaries.append(page_x1)
+
+    columns: list[tuple[float, float]] = []
+    for i in range(0, len(boundaries) - 1, 2):
+        cx0 = boundaries[i]
+        cx1 = boundaries[i + 1]
+        if cx1 - cx0 >= min_column_width:
+            columns.append((cx0, cx1))
+
+    if len(columns) < 2:
         return None
 
-    threshold = max(42.0, page_width * 0.18)
-    x_clusters = _cluster_x([item.x0 for item in narrow], threshold)
-    x_clusters = [c for c in x_clusters if len(c) >= 2]
+    centers = [(cx0 + cx1) / 2.0 for cx0, cx1 in columns]
 
-    if len(x_clusters) < 2:
+    # Consistency check: column widths shouldn't vary too wildly
+    col_widths = [c[1] - c[0] for c in columns]
+    max_w = max(col_widths)
+    min_w = min(col_widths)
+    if min_w > 0 and max_w / min_w > 3.0:
         return None
 
-    centers = sorted([median(c) for c in x_clusters])
+    return _ColumnGrid(
+        x0=page_x0,
+        x1=page_x1,
+        centers=centers,
+        gutters=interior_gutters,
+    )
 
-    # Reject clusters that are too close to be distinct columns
-    min_gap = page_width * 0.15
-    for i in range(1, len(centers)):
-        if centers[i] - centers[i - 1] < min_gap:
-            return None
 
-    return centers
+# --- Band splitting ---------------------------------------------------------
+
+
+def _split_page_bands(elements: list[Element]) -> list[list[Element]]:
+    """Split page elements into horizontal bands separated by full-width
+    structural elements or large Y-gaps.
+
+    A *band boundary* is one of:
+      - A heading (except probable drop-caps)
+      - A table or image
+      - A caption that spans the page width
+      - A Y gap > 18pt between consecutive body-text items
+
+    Each band is independently grid-ordered, which naturally handles
+    mixed layouts (full-heading → 3-column body → full-width figure →
+    2-column body → full-width table note).
+    """
+    if not elements:
+        return []
+
+    sorted_y = sorted(elements, key=lambda e: (-e.y0 if e.bbox else 0, e.index))
+    bands: list[list[Element]] = []
+    current: list[Element] = []
+    gap = 18.0
+
+    def _is_real_heading(el: Element) -> bool:
+        if el.type != "heading":
+            return False
+        # Drop cap (single oversized char) is NOT a heading boundary
+        if len(el.content.strip()) == 1 and el.font_size is not None and el.font_size >= 18:
+            return False
+        # Very large display heads that visually start a new section
+        return True
+
+    for el in sorted_y:
+        is_boundary = _is_real_heading(el) or el.type in ("table", "image")
+
+        if is_boundary and current:
+            bands.append(current)
+            current = []
+        current.append(el)
+        if is_boundary:
+            bands.append(current)
+            current = []
+
+    if current:
+        bands.append(current)
+
+    # If only one band, try Y-gap splitting
+    if len(bands) <= 1:
+        bands = []
+        current = []
+        for el in sorted_y:
+            if current and el.bbox and current[-1].bbox:
+                prev_bottom = current[-1].y1
+                curr_top = el.y0
+                if curr_top - prev_bottom > gap:
+                    if any(e.type in BODY_TYPES for e in current):
+                        bands.append(current)
+                        current = []
+            current.append(el)
+        if current:
+            bands.append(current)
+
+    return bands if len(bands) > 1 else [elements]
+
+
+# --- Grid-ordering with independent-block detection -------------------------
+
+
+def _order_by_grid(
+    elements: list[Element],
+    grid: _ColumnGrid,
+) -> tuple[list[Element], list[Element]]:
+    """Order elements by column grid, returning (main_flow, independent_blocks).
+
+    *Main flow*: elements assigned to columns, sorted top→bottom per column,
+    columns output left→right.
+
+    *Independent blocks*: elements whose bbox is narrower than the average
+    column width or sits partly in a gutter → likely sidebar, figure panel,
+    or diagram label.  Placed **after** the main flow of this band.
+    """
+    n = grid.n
+    col_main: list[list[Element]] = [[] for _ in range(n)]
+    independent: list[Element] = []
+    before_main: list[Element] = []
+    after_main: list[Element] = []
+    passthrough: list[Element] = []
+
+    avg_col_w = (grid.x1 - grid.x0) / n if n > 0 else 100.0
+    bbox_items = [e for e in elements if e.bbox]
+    band_top = max(e.y0 for e in bbox_items) if bbox_items else 0.0
+    band_bot = min(e.y1 for e in bbox_items) if bbox_items else 0.0
+
+    for item in elements:
+        if not item.bbox or item.type in ("table", "image"):
+            passthrough.append(item)
+            continue
+
+        # Full-width → before or after the column block
+        if is_full_width(item, elements):
+            if item.y0 >= band_top - 12:
+                before_main.append(item)
+            elif item.y1 <= band_bot + 12:
+                after_main.append(item)
+            else:
+                passthrough.append(item)
+            continue
+
+        # Detect independent block: narrower than 55% of a column
+        # AND its X center is ≥15pt from the nearest column center
+        item_cx = (item.x0 + item.x1) / 2.0
+        col_idx = grid.column_for_x(item_cx)
+        if col_idx is not None:
+            col_cx = grid.centers[col_idx]
+            x_offset = abs(item_cx - col_cx)
+        else:
+            x_offset = avg_col_w / 2.0
+
+        if item.width < avg_col_w * 0.55 and x_offset > 8.0:
+            independent.append(item)
+            continue
+
+        # Assign to nearest column
+        if col_idx is not None:
+            col_main[col_idx].append(item)
+        else:
+            # Off-grid element → XY sort into the flow
+            col_main[0].append(item)
+
+    def _pos_key(el: Element) -> tuple:
+        return (-el.y1, el.x0, el.index)
+
+    main_flow: list[Element] = []
+    main_flow.extend(sorted(before_main, key=_pos_key))
+    for c in col_main:
+        main_flow.extend(sorted(c, key=_pos_key))
+    main_flow.extend(sorted(passthrough, key=lambda e: e.index))
+    main_flow.extend(sorted(after_main, key=_pos_key))
+
+    return main_flow, independent
 
 
 def _order_xy_topological(elements: list[Element]) -> list[Element]:
@@ -1122,55 +1304,6 @@ def _order_xy_topological(elements: list[Element]) -> list[Element]:
             return (-el.y1, el.x0, el.index)
         return (0, 0, el.index)
     return sorted(elements, key=_key)
-
-
-def _order_by_n_columns(
-    elements: list[Element],
-    columns: list[float],
-) -> list[Element]:
-    """Sort page elements into N columns, preserving zone boundaries.
-
-    Full-width elements (headings, tables, figures, captions) that span
-    across columns are placed **before** or **after** the column block
-    depending on their vertical position.
-    """
-    n = len(columns)
-    col_items: list[list[Element]] = [[] for _ in range(n)]
-    before_cols: list[Element] = []
-    after_cols: list[Element] = []
-    passthrough: list[Element] = []
-
-    bbox_els = [e for e in elements if e.bbox]
-    y_top = max(e.y0 for e in bbox_els) if bbox_els else 0.0
-    y_bottom = min(e.y1 for e in bbox_els) if bbox_els else 0.0
-
-    for item in elements:
-        if not item.bbox or item.type in ("table", "image"):
-            passthrough.append(item)
-            continue
-        if item.type not in TEXT_TYPES or is_full_width(item, elements):
-            if item.y0 >= y_top - 12:
-                before_cols.append(item)
-            elif item.y1 <= y_bottom + 12:
-                after_cols.append(item)
-            else:
-                passthrough.append(item)
-            continue
-
-        distances = [abs(item.x0 - col) for col in columns]
-        col_idx = distances.index(min(distances))
-        col_items[col_idx].append(item)
-
-    def _pos_key(el: Element) -> tuple:
-        return (-el.y1, el.x0, el.index)
-
-    result: list[Element] = []
-    result.extend(sorted(before_cols, key=_pos_key))
-    for items in col_items:
-        result.extend(sorted(items, key=_pos_key))
-    result.extend(sorted(passthrough, key=lambda item: item.index))
-    result.extend(sorted(after_cols, key=_pos_key))
-    return result
 
 
 # --- Drop-cap repair --------------------------------------------------------
@@ -1637,16 +1770,6 @@ def is_full_width(item: Element, elements: list[Element]) -> bool:
 
 def vertical_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
     return min(a[3], b[3]) - max(a[1], b[1])
-
-
-def _cluster_x(values: list[float], threshold: float) -> list[list[float]]:
-    clusters: list[list[float]] = []
-    for value in sorted(values):
-        if not clusters or abs(value - median(clusters[-1])) > threshold:
-            clusters.append([value])
-        else:
-            clusters[-1].append(value)
-    return clusters
 
 
 def _bbox(value: Any) -> tuple[float, float, float, float] | None:
