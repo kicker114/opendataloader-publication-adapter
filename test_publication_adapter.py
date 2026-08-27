@@ -359,6 +359,67 @@ class PublicationAdapterTest(unittest.TestCase):
             self.assertEqual(len(load_elements(path)), 1)
             self.assertEqual(len(load_elements(path, include_footnote_candidates=True)), 2)
 
+    def test_image_stays_in_body_not_structured_block(self):
+        elements = [
+            element(0, "paragraph", 1, (10, 500, 300, 525), "Body text before the picture.", size=10.0),
+            Element(
+                1,
+                "image",
+                1,
+                (10, 200, 300, 400),
+                "![photo](img.png)",
+                None,
+                None,
+                {"type": "image", "content": "", "source": "img.png"},
+            ),
+            element(2, "paragraph", 1, (10, 150, 300, 180), "Body text after the picture.", size=10.0),
+        ]
+
+        output = adapt(elements, detachable_blocks=True)
+
+        self.assertIn("![photo](img.png)", output)
+        self.assertNotIn("## Tables", output)
+        self.assertNotIn("### Table p1", output)
+
+    def test_load_elements_surfaces_nested_image(self):
+        raw = """{
+          "kids": [
+            {"type": "text block", "page number": 3, "bounding box": [0, 0, 100, 100],
+             "kids": [
+               {"type": "image", "page number": 3, "bounding box": [0, 0, 100, 100], "source": "photo.png"}
+             ]}
+          ]
+        }"""
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "nested.json"
+            path.write_text(raw)
+
+            images = [e for e in load_elements(path) if e.type == "image"]
+
+        self.assertEqual(len(images), 1)
+        self.assertIn("![", images[0].content)
+        self.assertIn("photo.png", images[0].content)
+
+    def test_bottom_text_on_image_page_is_not_insert(self):
+        elements = [
+            Element(
+                0,
+                "image",
+                1,
+                (10, 300, 300, 700),
+                "![p](a.png)",
+                None,
+                None,
+                {"type": "image", "content": "", "source": "a.png"},
+            ),
+            element(1, "paragraph", 1, (10, 35, 300, 50), "A photo credit line under the picture.", size=7.0),
+        ]
+
+        output = adapt(elements, detachable_blocks=True)
+
+        self.assertIn("A photo credit line under the picture.", output)
+        self.assertNotIn("## Detached Blocks", output)
+
 
 if __name__ == "__main__":
     unittest.main()

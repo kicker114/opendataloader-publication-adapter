@@ -327,6 +327,33 @@ DEFAULT_DETACHABLE_RULES = DetachableBlockRules()
 # --- Loading ----------------------------------------------------------------
 
 
+def _nested_images(items: list[Any]) -> list[dict]:
+    """Collect image dicts nested inside container blocks (``text block`` etc.).
+
+    opendataloader occasionally wraps an image in a ``text block`` container
+    instead of emitting it as a top-level ``image``. ``_content`` flattens text
+    kids but drops an image's ``source`` (which lives outside ``content``), so
+    those pictures would silently vanish. This walks nested ``kids``/``list
+    items`` and returns every image found below the top level.
+    """
+    found: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for key in ("kids", "list items"):
+            kids = item.get(key)
+            if not isinstance(kids, list):
+                continue
+            for child in kids:
+                if not isinstance(child, dict):
+                    continue
+                if str(child.get("type", "")).strip() == "image":
+                    found.append(child)
+                else:
+                    found.extend(_nested_images([child]))
+    return found
+
+
 def load_elements(path: Path, include_footnote_candidates: bool = False) -> list[Element]:
     data = json.loads(path.read_text(errors="replace"))
     elements: list[Element] = []
@@ -368,6 +395,26 @@ def load_elements(path: Path, include_footnote_candidates: bool = False) -> list
                 raw=item,
             )
         )
+
+    # opendataloader wraps a few images in `text block` containers; `_content`
+    # drops their `source`, so surface them as top-level images (unique indices
+    # past the top-level kid count).
+    base = len(data.get("kids", []))
+    for offset, nested in enumerate(_nested_images(data.get("kids", []))):
+        source = nested.get("source", "")
+        alt = normalize_text(_content(nested)) or "image"
+        elements.append(
+            Element(
+                index=base + offset,
+                type="image",
+                page=int(nested.get("page number") or 0),
+                bbox=_bbox(nested.get("bounding box")),
+                content=f"![{alt}]({source})" if source else f"![{alt}](image.png)",
+                font=nested.get("font"),
+                font_size=_float(nested.get("font size")),
+                raw=nested,
+            )
+        )
     return elements
 
 
@@ -379,6 +426,7 @@ def adapt(
     footnote_pairing: bool = False,
     detachable_blocks: bool = False,
     detachable_rules: DetachableBlockRules = DEFAULT_DETACHABLE_RULES,
+    audit: list[dict[str, Any]] | None = None,
 ) -> str:
     # Pre-compute running-header indices (uses original ordering by page)
     running_header_indices = _find_running_header_indices(elements)
@@ -389,12 +437,27 @@ def adapt(
     # Repair drop caps BEFORE ordering so that the merged element
     # (first letter + rest of paragraph) has the correct bbox and
     # can be properly positioned in the column flow.
-    repaired = repair_drop_caps(body)
+    repaired = repair_drop_caps(body, audit)
 
     ordered = order_elements(repaired)
     if detachable_blocks:
-        ordered, _ = remove_page_furniture(ordered, detachable_rules, running_header_indices)
+        ordered, removed = remove_page_furniture(ordered, detachable_rules, running_header_indices)
         ordered, structured = separate_structured_blocks(ordered, detachable_rules)
+        if audit is not None:
+            for block in removed:
+                audit.append({
+                    "action": "remove-furniture",
+                    "page": block.page,
+                    "kind": block.kind,
+                    "detail": _snippet(block.content),
+                })
+            for block in structured:
+                audit.append({
+                    "action": "structured-block",
+                    "page": block.page,
+                    "kind": block.kind,
+                    "detail": _snippet(block.title),
+                })
     else:
         structured = []
     repaired = ordered
@@ -406,7 +469,21 @@ def adapt(
         repaired, detached = separate_insert_blocks(repaired, detachable_rules)
     else:
         detached = []
-    blocks = render_blocks(repaired)
+    if audit is not None:
+        for block in detached:
+            audit.append({
+                "action": "detach-insert",
+                "page": block.page,
+                "kind": block.kind,
+                "detail": _snippet(block.content),
+            })
+        for footnote in footnotes:
+            audit.append({
+                "action": "footnote-pair",
+                "page": footnote.page,
+                "detail": _snippet(footnote.text),
+            })
+    blocks = render_blocks(repaired, audit)
     if footnotes:
         blocks.append(render_footnotes(footnotes))
     if structured:
@@ -428,6 +505,8 @@ def remove_page_furniture(
     removed: list[DetachedBlock] = []
     for element in elements:
         if element.index in running_header_indices:
+            removed.append(DetachedBlock("page-furniture", element.page, element.content, frozenset({element.index})))
+        elif looks_like_page_number(element.content):
             removed.append(DetachedBlock("page-furniture", element.page, element.content, frozenset({element.index})))
         elif is_page_furniture(element, elements, rules):
             removed.append(DetachedBlock("page-furniture", element.page, element.content, frozenset({element.index})))
@@ -463,7 +542,11 @@ def separate_structured_blocks(
         page_elements.setdefault(element.page, []).append(element)
 
     for element in elements:
-        if element.type not in ("table", "image") or element.index in used_indexes:
+        # Only tables are separated into structured blocks. Image elements stay
+        # in the reading flow (rendered as `![alt](source)`), so a photo-heavy
+        # book keeps its pictures inline with their captions instead of turning
+        # each image into an empty "Table pN" block.
+        if element.type != "table" or element.index in used_indexes:
             continue
         if element.bbox:
             structured_boxes.setdefault(element.page, []).append(element.bbox)
@@ -912,6 +995,26 @@ def is_page_furniture(element: Element, elements: list[Element], rules: Detachab
     return True
 
 
+def is_image_caption(element: Element, elements: list[Element]) -> bool:
+    """True when small page-bottom text sits on a page that carries an image.
+
+    Photo captions (a credit line under a picture) are smaller than body text
+    and often land in the page's bottom band, which would otherwise misclassify
+    them as footnotes/sidebar inserts. In a photo-heavy book a spread that has
+    an image treats its bottom small text as a caption, not a sidebar insert:
+    the caption belongs in the reading flow beside its picture. Proximity-based
+    matching does not work here because a two-page spread can put the image on
+    one page and its credit on the other, and a full-bleed photo can end well
+    above a bottom-margin caption.
+    """
+    if not element.bbox:
+        return False
+    return any(
+        other.page == element.page and other.type == "image" and other.bbox
+        for other in elements
+    )
+
+
 def is_insert_block(element: Element, elements: list[Element], rules: DetachableBlockRules) -> bool:
     if not element.bbox or element.type not in BODY_TYPES | {"list item"}:
         return False
@@ -922,6 +1025,8 @@ def is_insert_block(element: Element, elements: list[Element], rules: Detachable
         return False
     body_size = page_body_font_size(element.page, elements)
     if body_size and element.font_size and element.font_size >= body_size * rules.small_font_ratio:
+        return False
+    if is_image_caption(element, elements):
         return False
     return True
 
@@ -975,6 +1080,20 @@ def looks_like_running_header(text: str) -> bool:
     if re.fullmatch(r"\S.{0,80}\s+\d{1,4}", text):
         return True
     return False
+
+
+_PAGE_NUMBER_RE = re.compile(r"\d{1,4}\s+\d{1,4}")
+
+
+def looks_like_page_number(text: str) -> bool:
+    """True for a standalone spread page number like '086 087' or '384 385'.
+
+    These are two space-separated integers (the two printed page numbers of a
+    two-page spread). They are emitted as both ``heading`` and ``paragraph``
+    elements, so detection is type-independent and lives outside
+    :func:`is_page_furniture`, which deliberately skips headings.
+    """
+    return bool(_PAGE_NUMBER_RE.fullmatch(normalize_text(text)))
 
 
 def has_letters(text: str) -> bool:
@@ -1488,7 +1607,7 @@ def _order_xy_topological(elements: list[Element]) -> list[Element]:
 # --- Drop-cap repair --------------------------------------------------------
 
 
-def repair_drop_caps(elements: list[Element]) -> list[Element]:
+def repair_drop_caps(elements: list[Element], audit: list[dict[str, Any]] | None = None) -> list[Element]:
     repaired: list[Element] = []
     skip_indices: set[int] = set()
     for idx, current in enumerate(elements):
@@ -1521,6 +1640,12 @@ def repair_drop_caps(elements: list[Element]) -> list[Element]:
                 repaired.append(merged)
                 skip_indices.add(candidate.index)
                 matched = True
+                if audit is not None:
+                    audit.append({
+                        "action": "drop-cap",
+                        "page": current.page,
+                        "detail": _snippet(current.content) + " ⇥ " + _snippet(candidate.content),
+                    })
                 break
             # Found body text but not a drop cap match — keep scanning
             # (e.g. "I" should match "n terms", not "Liebfraumilch")
@@ -1561,30 +1686,56 @@ def is_drop_cap(first: Element, second: Element) -> bool:
 # --- Rendering ---------------------------------------------------------------
 
 
-def render_blocks(elements: list[Element]) -> list[str]:
+def _snippet(text: str, limit: int = 40) -> str:
+    text = text.strip()
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def render_blocks(elements: list[Element], audit: list[dict[str, Any]] | None = None) -> list[str]:
     blocks: list[str] = []
     body_median = median_body_font_size(elements)
     previous: Element | None = None
     for element in elements:
+        # TOC runs must be split on the RAW content: CJK space收敛 (applied by
+        # normalize_text inside render_element) would otherwise strip the
+        # 标题↔页码 separator before we can detect the page-number boundaries.
+        toc_parts = _split_toc_entries(element.content) if element.type in BODY_TYPES else []
+        if toc_parts:
+            blocks.extend(toc_parts)
+            previous = replace(element, content=element.content)
+            if audit is not None:
+                audit.append({
+                    "action": "toc-split",
+                    "page": element.page,
+                    "entries": len(toc_parts),
+                    "detail": _snippet(element.content),
+                })
+            continue
+
         rendered = render_element(element, body_median)
         if not rendered:
             continue
 
-        # Try splitting merged glossary entries within a single paragraph
-        if element.type in BODY_TYPES:
-            glossary_parts = _split_glossary_entries(rendered)
-        else:
-            glossary_parts = []
+        # Glossary runs split into entries and re-merged into the surrounding
+        # paragraph flow.
+        glossary_parts = _split_glossary_entries(rendered) if element.type in BODY_TYPES else []
 
         if glossary_parts:
             for part in glossary_parts:
-                if previous and should_merge_cross_page(previous, element) and blocks:
+                if previous and should_merge_paragraph(previous, element) and blocks:
                     blocks[-1] = merge_text(blocks[-1], part)
                 else:
                     blocks.append(part)
                 previous = replace(element, content=part)
         else:
-            if previous and should_merge_cross_page(previous, element) and blocks:
+            if previous and should_merge_paragraph(previous, element) and blocks:
+                if audit is not None:
+                    audit.append({
+                        "action": "merge",
+                        "page": element.page,
+                        "kind": "cross-page" if previous.page != element.page else "within-page",
+                        "detail": _snippet(blocks[-1]) + " ⇥ " + _snippet(rendered),
+                    })
                 blocks[-1] = merge_text(blocks[-1], rendered)
             else:
                 blocks.append(rendered)
@@ -1623,6 +1774,11 @@ def render_element(element: Element, body_median: float | None = None) -> str:
 
     if element.type == "caption":
         return f"> {text}"
+
+    if element.type == "paragraph" and is_scene_break(text):
+        # U+2217 asterisk operator: a literal dinkus that survives Markdown
+        # parsers AND pandoc's docx writer (bare '* * *' is dropped there).
+        return "∗ ∗ ∗"
 
     return text
 
@@ -1871,8 +2027,13 @@ def _bbox_overlap_ratio(a: tuple[float, float, float, float], b: tuple[float, fl
     return intersection / base
 
 
-def should_merge_cross_page(previous: Element, current: Element) -> bool:
-    if previous.page + 1 != current.page:
+def should_merge_paragraph(previous: Element, current: Element) -> bool:
+    """Whether ``current`` continues the paragraph opened by ``previous``.
+
+    Merges both within a page (line reflow / vertical-text residual) and across
+    an adjacent page boundary; a gap of 2+ pages never merges.
+    """
+    if current.page - previous.page > 1:
         return False
     if previous.type not in BODY_TYPES or current.type not in BODY_TYPES:
         return False
@@ -1890,11 +2051,66 @@ def should_merge_cross_page(previous: Element, current: Element) -> bool:
         curr_is_cjk = _is_cjk_font(current)
         if not (prev_is_cjk != curr_is_cjk and _same_body_font_ratio(previous.font_size, current.font_size)):
             return False
-    if previous.bbox and current.bbox:
+    if previous.page == current.page:
+        # Within a page, require geometric reading-flow adjacency — a merged
+        # pair must sit on the same line or on consecutive lines of the same
+        # column, otherwise we'd glue scattered infographic callouts.
+        if previous.bbox and current.bbox and not _is_reading_adjacent(previous, current):
+            return False
+    elif previous.bbox and current.bbox:
+        # Cross-page: bboxes live in different coordinate systems, so fall
+        # back to a width-compatibility guard.
         width_base = max(previous.width, current.width, 1.0)
         if abs(previous.width - current.width) / width_base > 0.28:
             return False
     return True
+
+
+def _is_multiline_block(element: Element) -> bool:
+    """True if ``element``'s bbox spans more than a single line of text.
+
+    OpenDataLoader joins a wrapped run into one fragment whose bbox covers all
+    its lines; such a block is far taller than one ``font_size``. Two single-
+    line fragments can never invert their bboxes in reading flow, so this is
+    the signal that distinguishes a legitimate multi-line continuation from
+    scattered single-line infographic callouts.
+    """
+    if not element.bbox:
+        return False
+    height = element.bbox[3] - element.bbox[1]
+    if element.font_size and element.font_size > 0:
+        return height > element.font_size * 1.8
+    return height > 20.0
+
+
+def _is_reading_adjacent(previous: Element, current: Element) -> bool:
+    """Whether ``current`` immediately follows ``previous`` in reading flow.
+
+    Continuation requires geometric closeness: either the same visual line
+    (small horizontal gap — e.g. a line-wrap split ``3.87`` → ``万亿``), or
+    the next line of the same column (small vertical gap with horizontal
+    overlap). Scattered infographic fragments fail both and are never merged.
+    """
+    y_overlap = vertical_overlap(previous.bbox, current.bbox)
+    if y_overlap > 0:
+        gap = current.x0 - previous.x1
+        return -8.0 <= gap <= 15.0
+    y_gap = current.y0 - previous.y1
+    if y_gap >= 0:
+        # Normal flow: current starts below previous's last line.
+        if y_gap > 30.0:
+            return False
+        return _bbox_overlap_ratio(previous.bbox, current.bbox) > 0.3
+    # Inverted bbox (current's top above previous's bottom): only legitimate
+    # when a multi-line fragment is involved — its tall bbox top sits above
+    # the previous single line's bottom (e.g. `正式通过` → `《广东省…》`).
+    if not (_is_multiline_block(previous) or _is_multiline_block(current)):
+        return False
+    nearest_y_gap = min(
+        abs(current.y0 - previous.y1),
+        abs(previous.y0 - current.y1),
+    )
+    return nearest_y_gap <= 20.0 and _bbox_overlap_ratio(previous.bbox, current.bbox) > 0.85
 
 
 def _is_cjk_font(element: Element) -> bool:
@@ -1947,7 +2163,8 @@ def render_list(raw: dict[str, Any]) -> str:
 
     lines = []
     for idx, item in enumerate(items, start=1):
-        text = normalize_text(_content(item))
+        raw_text = _content(item)
+        text = _split_toc_item(raw_text) or normalize_text(raw_text)
         if text:
             if is_ordered:
                 lines.append(f"{idx}. {text}")
@@ -1971,7 +2188,7 @@ def list_item_content(raw: dict[str, Any]) -> str:
                 text = _content(child)
                 if text:
                     parts.append(text)
-    return " ".join(parts)
+    return _cjk_aware_join(parts)
 
 
 def _content(raw: dict[str, Any]) -> str:
@@ -1987,7 +2204,7 @@ def _content(raw: dict[str, Any]) -> str:
                     text = _content(child)
                     if text:
                         parts.append(text)
-    return " ".join(parts)
+    return _cjk_aware_join(parts)
 
 
 # --- Glossary-entry splitting -----------------------------------------------
@@ -2032,14 +2249,114 @@ def _split_glossary_entries(text: str) -> list[str]:
     return parts if len(parts) > 1 else []
 
 
+# Zero-padded 3-digit TOC page number (e.g. "002"). Deliberately excludes
+# bare 3-digit numerals like "283" that appear in ordinary body text.
+_TOC_PAGE_RE = re.compile(r"0\d\d")
+
+
+def _split_toc_entries(text: str) -> list[str]:
+    """Split a merged table-of-contents run into ``标题<TAB>页码`` entries.
+
+    A multi-column TOC is often extracted as a single block where several
+    ``标题 三位补零页码`` pairs are concatenated (``推荐序 002 序 002 …``).
+    Each zero-padded page number closes the preceding title; the result is one
+    entry per line so the reader sees a normal TOC, not a glued string.
+    """
+    tokens = text.split()
+    page_count = sum(1 for token in tokens if _TOC_PAGE_RE.fullmatch(token))
+    if page_count < 2:
+        return []
+    entries: list[str] = []
+    title_parts: list[str] = []
+    for token in tokens:
+        if _TOC_PAGE_RE.fullmatch(token):
+            title = normalize_text(" ".join(title_parts))
+            if title:
+                entries.append(f"{title}\t{token}")
+            title_parts = []
+        else:
+            title_parts.append(token)
+    if title_parts:
+        entries.append(normalize_text(" ".join(title_parts)))
+    return entries
+
+
+# Sub-TOC list item: chapter.subsection + title + trailing 3-digit page number
+# (e.g. ``1.1 地火引爆深圳 020``, ``2.1 …（20 世纪 80 年代）134``). The
+# chapter↔page separators are structural and must survive CJK space收敛.
+_SUBTOC_ITEM_RE = re.compile(r"^(\d+\.\d+)\s+(.+?)\s*(\d{3})$")
+
+
+def _split_toc_item(text: str) -> str | None:
+    """Preserve a sub-TOC item's chapter↔page separator, collapsing CJK
+    spaces inside the title only."""
+    match = _SUBTOC_ITEM_RE.match(text)
+    if not match:
+        return None
+    chapter, title, page = match.groups()
+    return f"{chapter} {normalize_text(title)} {page}"
+
+
+# CJK 字符/标点范围（用于 CJK 感知拼接与空格收敛）。
+_CJK_RANGE = "一-鿿　-〿＀-￯"
+_CJK_CHAR_RE = re.compile(rf"[{_CJK_RANGE}]")
+# 与 CJK 字符/CJK 标点相邻的横向空格（出版流无需映射回 PDF，可安全收敛）。
+_CJK_ADJACENT_SPACE_RE = re.compile(
+    rf"(?<=[{_CJK_RANGE}])[ 　]+|[ 　]+(?=[{_CJK_RANGE}])"
+)
+
+
 def normalize_text(text: str) -> str:
-    return re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+", " ", text).strip()
+    return _CJK_ADJACENT_SPACE_RE.sub("", text)
+
+
+_SCENE_BREAK_RE = re.compile(r"^[\s~*·•◦‣❧❦✦✧◆◇–—]+$")
+
+
+def is_scene_break(text: str) -> bool:
+    """True when a paragraph is only an ornamental scene-break dinkus
+    (e.g. '~~~', '* * *', '· · ·'). Markdown treats '~~~' as a code-fence
+    delimiter, which swallows all following content until the next fence,
+    so such ornaments must be re-emitted as a literal dinkus instead."""
+    if len(text) < 3:
+        return False
+    if not _SCENE_BREAK_RE.match(text):
+        return False
+    return len(re.sub(r"\s+", "", text)) >= 3
+
+
+def _is_cjk_char(ch: str) -> bool:
+    return bool(_CJK_CHAR_RE.match(ch))
+
+
+def _cjk_aware_join(parts: list[str]) -> str:
+    """Join text fragments, inserting a space only between Latin/ASCII runs.
+
+    CJK-adjacent fragments are joined directly (``所有``+``热爱深圳的``+``人``
+    → ``所有热爱深圳的人``), while Latin runs keep their word separation.
+    """
+    if not parts:
+        return ""
+    result = parts[0]
+    for part in parts[1:]:
+        sep = " "
+        if result and part and (_is_cjk_char(result[-1]) or _is_cjk_char(part[0])):
+            sep = ""
+        result += sep + part
+    return result
 
 
 def merge_text(left: str, right: str) -> str:
     if left.endswith("-"):
         return left[:-1] + right.lstrip()
-    return left.rstrip() + " " + right.lstrip()
+    left_stripped = left.rstrip()
+    right_stripped = right.lstrip()
+    if not left_stripped or not right_stripped:
+        return left_stripped + right_stripped
+    if _is_cjk_char(left_stripped[-1]) or _is_cjk_char(right_stripped[0]):
+        return left_stripped + right_stripped
+    return left_stripped + " " + right_stripped
 
 
 def join_drop_cap(letter: str, text: str) -> str:
@@ -2102,16 +2419,32 @@ def main() -> int:
         action="store_true",
         help="Apply configured detachable-block rules: remove page furniture and separate insert blocks.",
     )
+    parser.add_argument(
+        "--audit",
+        type=Path,
+        help="Write a JSON audit log of every structural change (removed furniture, merges, drop caps, TOC splits).",
+    )
     args = parser.parse_args()
 
+    audit: list[dict[str, Any]] = []
     markdown = adapt(
         load_elements(args.json_path, include_footnote_candidates=args.footnote_pairing or args.detachable_blocks),
         footnote_pairing=args.footnote_pairing,
         detachable_blocks=args.detachable_blocks,
+        audit=audit if args.audit else None,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(markdown)
     print(f"Wrote {args.output}")
+
+    if args.audit:
+        args.audit.parent.mkdir(parents=True, exist_ok=True)
+        args.audit.write_text(json.dumps(audit, ensure_ascii=False, indent=2) + "\n")
+        summary: dict[str, int] = {}
+        for record in audit:
+            summary[record["action"]] = summary.get(record["action"], 0) + 1
+        parts = ", ".join(f"{k}={v}" for k, v in sorted(summary.items()))
+        print(f"Wrote {args.audit} ({len(audit)} structural changes: {parts})")
     return 0
 
 
