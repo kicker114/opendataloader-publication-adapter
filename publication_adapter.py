@@ -18,6 +18,21 @@ BLOCK_TYPES = TEXT_TYPES | {"list", "table"}
 TERMINAL_RE = re.compile(r"""[.!?;:)"'\]\}]\s*$|[。！？《》”）]""")
 FOOTNOTE_DEF_RE = re.compile(r"^\s*(\d{1,3}|[*#†‡§‖¶①②③])[\).:\]]?\s+(.+)$")
 DOT_ENCODED_RE = re.compile(r"\.[A-Za-z]")
+# 断词标记：ASCII 连字符或软连字符 U+00AD，允许其后有被折断留下的空白。
+TRAILING_HYPHEN_RE = re.compile(r"(?:-|\xad)\s*$")
+# Markdown 标题前缀（`#`..`######` + 空白），合并成正文块时需要去掉。
+_HEADING_PREFIX_RE = re.compile(r"^\s*#{1,6}\s+")
+# 可承接断词的块类型：正文、标题、列表。脚注、表格、图注不在其列 —— 断词
+# 不会跨到这些块上，粘连会把脚注/图注并进正文。
+_WORD_TAIL_TYPES = frozenset({"paragraph", "text block", "heading", "list item", "list"})
+
+
+def _starts_word_tail(text: str) -> bool:
+    """True when ``text`` opens with a lowercase letter — the shape of a word
+    continuation after a line break, as opposed to a new sentence or a
+    numbered block that happens to follow a hyphenated fragment."""
+    stripped = text.strip()
+    return bool(stripped) and stripped[0].islower()
 
 # --- Dot-encoding detection and fix -----------------------------------------
 
@@ -427,7 +442,12 @@ def adapt(
     detachable_blocks: bool = False,
     detachable_rules: DetachableBlockRules = DEFAULT_DETACHABLE_RULES,
     audit: list[dict[str, Any]] | None = None,
+    drop_images: bool = False,
 ) -> str:
+    if drop_images:
+        # Pure-text output: page scans and plates are not represented at all.
+        elements = [element for element in elements if element.type != "image"]
+
     # Pre-compute running-header indices (uses original ordering by page)
     running_header_indices = _find_running_header_indices(elements)
 
@@ -2035,6 +2055,18 @@ def should_merge_paragraph(previous: Element, current: Element) -> bool:
     """
     if current.page - previous.page > 1:
         return False
+    # A fragment ending inside a word (trailing hyphen or soft hyphen) is
+    # continued by the next element whatever the engine called it: a break in
+    # the middle of a word cannot be a block boundary, so the type, font and
+    # geometry guards do not apply. Require a lowercase tail so that a
+    # continuation lost at a page break is not glued onto unrelated text.
+    if (
+        previous.type in _WORD_TAIL_TYPES
+        and current.type in _WORD_TAIL_TYPES
+        and TRAILING_HYPHEN_RE.search(previous.content)
+        and _starts_word_tail(current.content)
+    ):
+        return True
     if previous.type not in BODY_TYPES or current.type not in BODY_TYPES:
         return False
     if previous.content.startswith("#") or current.content.startswith("#"):
@@ -2066,33 +2098,27 @@ def should_merge_paragraph(previous: Element, current: Element) -> bool:
     return True
 
 
-def _is_multiline_block(element: Element) -> bool:
-    """True if ``element``'s bbox spans more than a single line of text.
-
-    OpenDataLoader joins a wrapped run into one fragment whose bbox covers all
-    its lines; such a block is far taller than one ``font_size``. Two single-
-    line fragments can never invert their bboxes in reading flow, so this is
-    the signal that distinguishes a legitimate multi-line continuation from
-    scattered single-line infographic callouts.
-    """
-    if not element.bbox:
-        return False
-    height = element.bbox[3] - element.bbox[1]
-    if element.font_size and element.font_size > 0:
-        return height > element.font_size * 1.8
-    return height > 20.0
-
-
 def _is_reading_adjacent(previous: Element, current: Element) -> bool:
     """Whether ``current`` immediately follows ``previous`` in reading flow.
 
     Continuation requires geometric closeness: either the same visual line
     (small horizontal gap — e.g. a line-wrap split ``3.87`` → ``万亿``), or
-    the next line of the same column (small vertical gap with horizontal
+    the next line of the same column (small edge-to-edge gap with horizontal
     overlap). Scattered infographic fragments fail both and are never merged.
+
+    Line-to-line adjacency is measured edge-to-edge in *either* vertical
+    direction, so text layers that run bottom-up (``current`` sits above
+    ``previous``, as in scanned books whose page box is rotated) follow the
+    same rule as top-down ones.
     """
+    previous_height = previous.y1 - previous.y0
+    current_height = current.y1 - current.y0
     y_overlap = vertical_overlap(previous.bbox, current.bbox)
-    if y_overlap > 0:
+    if y_overlap > 0 and y_overlap >= 0.5 * min(previous_height, current_height):
+        # Same visual line: the fragments share most of their line box, so
+        # the only gap left to close is horizontal. Consecutive lines whose
+        # boxes merely touch must not take this branch — their horizontal gap
+        # spans the column and would never match.
         gap = current.x0 - previous.x1
         return -8.0 <= gap <= 15.0
     y_gap = current.y0 - previous.y1
@@ -2101,16 +2127,18 @@ def _is_reading_adjacent(previous: Element, current: Element) -> bool:
         if y_gap > 30.0:
             return False
         return _bbox_overlap_ratio(previous.bbox, current.bbox) > 0.3
-    # Inverted bbox (current's top above previous's bottom): only legitimate
-    # when a multi-line fragment is involved — its tall bbox top sits above
-    # the previous single line's bottom (e.g. `正式通过` → `《广东省…》`).
-    if not (_is_multiline_block(previous) or _is_multiline_block(current)):
+    # Bottom-up flow: current's top sits above previous's bottom. Either the
+    # page box is rotated (the whole text layer reads bottom-up, as in scanned
+    # books) or a tall fragment's bbox reaches up past the previous line
+    # (e.g. `正式通过` → `《广东省…》`). Both are consecutive lines, so the
+    # boxes must overlap or nearly touch; a blank line between them (a gap of
+    # roughly one line box) is a paragraph break, not a continuation.
+    gap = max(previous.y0, current.y0) - min(previous.y1, current.y1)
+    if gap > 0.35 * min(previous_height, current_height):
         return False
-    nearest_y_gap = min(
-        abs(current.y0 - previous.y1),
-        abs(previous.y0 - current.y1),
-    )
-    return nearest_y_gap <= 20.0 and _bbox_overlap_ratio(previous.bbox, current.bbox) > 0.85
+    if -gap > 20.0:
+        return False
+    return _bbox_overlap_ratio(previous.bbox, current.bbox) > 0.85
 
 
 def _is_cjk_font(element: Element) -> bool:
@@ -2306,7 +2334,12 @@ _CJK_ADJACENT_SPACE_RE = re.compile(
 )
 
 
+# 片段内部残留的折行软连字符（后面还有词尾）：连同折行空白一并收敛。
+_SOFT_HYPHEN_BREAK_RE = re.compile(r"\xad\s+(?=\S)")
+
+
 def normalize_text(text: str) -> str:
+    text = _SOFT_HYPHEN_BREAK_RE.sub("", text)
     text = re.sub(r"\s+", " ", text).strip()
     return _CJK_ADJACENT_SPACE_RE.sub("", text)
 
@@ -2348,8 +2381,16 @@ def _cjk_aware_join(parts: list[str]) -> str:
 
 
 def merge_text(left: str, right: str) -> str:
-    if left.endswith("-"):
-        return left[:-1] + right.lstrip()
+    # A word broken across lines ends with a hyphen — ASCII in latin typesetting,
+    # the soft hyphen U+00AD in OCR text layers. Drop the marker, keep any
+    # trailing space, and close the word up.
+    closed = TRAILING_HYPHEN_RE.sub("", left)
+    if closed != left:
+        # The tail of a broken word is body text even when the engine tagged
+        # its fragment as a heading, so a Markdown heading prefix on either
+        # side of the join is spurious — without this, `######` lands inside
+        # the word (e.g. `свидетельству###### ет`).
+        return _HEADING_PREFIX_RE.sub("", closed) + _HEADING_PREFIX_RE.sub("", right).lstrip()
     left_stripped = left.rstrip()
     right_stripped = right.lstrip()
     if not left_stripped or not right_stripped:
@@ -2420,6 +2461,11 @@ def main() -> int:
         help="Apply configured detachable-block rules: remove page furniture and separate insert blocks.",
     )
     parser.add_argument(
+        "--no-images",
+        action="store_true",
+        help="Emit pure text: drop every image element (page scans, plates, diagrams) instead of linking it.",
+    )
+    parser.add_argument(
         "--audit",
         type=Path,
         help="Write a JSON audit log of every structural change (removed furniture, merges, drop caps, TOC splits).",
@@ -2432,6 +2478,7 @@ def main() -> int:
         footnote_pairing=args.footnote_pairing,
         detachable_blocks=args.detachable_blocks,
         audit=audit if args.audit else None,
+        drop_images=args.no_images,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(markdown)

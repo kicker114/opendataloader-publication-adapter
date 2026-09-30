@@ -420,6 +420,55 @@ class PublicationAdapterTest(unittest.TestCase):
         self.assertIn("A photo credit line under the picture.", output)
         self.assertNotIn("## Detached Blocks", output)
 
+    def test_merges_bottom_up_adjacent_lines(self):
+        # Scanned books whose page box is rotated carry a text layer that reads
+        # bottom-up: each line sits just above the previous one's box.
+        elements = [
+            element(0, "paragraph", 1, (49, 579.4, 380.7, 605.6), "первая строка абзаца", size=10.0),
+            element(1, "paragraph", 1, (49, 553.8, 380.6, 579.9), "вторая строка абзаца.", size=10.0),
+        ]
+
+        self.assertEqual(adapt(elements), "первая строка абзаца вторая строка абзаца.\n")
+
+    def test_blank_line_between_fragments_is_not_merged(self):
+        # A full line-box gap is a paragraph break, not a continuation.
+        elements = [
+            element(0, "paragraph", 1, (10, 180, 90, 200), "left top paragraph with enough text"),
+            element(1, "paragraph", 1, (10, 140, 90, 160), "left lower paragraph with enough text"),
+        ]
+
+        self.assertEqual(
+            adapt(elements),
+            "left top paragraph with enough text\n\nleft lower paragraph with enough text\n",
+        )
+
+    def test_soft_hyphen_closes_word_broken_across_lines(self):
+        elements = [
+            element(0, "paragraph", 1, (49, 579.4, 380.7, 605.6), "провела на курор\xad", size=10.0),
+            element(1, "paragraph", 1, (49, 553.8, 380.6, 579.9), "те Friedrichroda.", size=10.0),
+        ]
+
+        self.assertEqual(adapt(elements), "провела на курорте Friedrichroda.\n")
+
+    def test_no_images_emits_pure_text(self):
+        elements = [
+            element(0, "image", 1, (0, 0, 488, 623), "![scan](page1.png)"),
+            element(1, "paragraph", 1, (49, 500, 380, 520), "Only the text survives."),
+        ]
+
+        self.assertIn("![scan](page1.png)", adapt(elements))
+        self.assertEqual(adapt(elements, drop_images=True), "Only the text survives.\n")
+
+    def test_word_tail_keeps_no_heading_prefix(self):
+        # A fragment the engine tagged as a heading can still be the tail of a
+        # word broken across the line; the marker must not land inside the word.
+        elements = [
+            element(0, "paragraph", 1, (49, 579.4, 380.7, 605.6), "свидетельству\xad", size=10.0),
+            element(1, "heading", 1, (49, 553.8, 380.6, 579.9), "ет следующий комментарий.", size=10.0),
+        ]
+
+        self.assertEqual(adapt(elements), "свидетельствует следующий комментарий.\n")
+
 
 if __name__ == "__main__":
     unittest.main()
