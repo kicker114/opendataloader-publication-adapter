@@ -532,6 +532,13 @@ class PublicationAdapterTest(unittest.TestCase):
     def test_ordinal_hyphen_is_kept(self):
         self.assertEqual(merge_text("было 2-", "го января."), "было 2-го января.")
 
+    def test_digit_hyphen_branch_drops_block_prefix_and_soft_hyphen(self):
+        # The heading marker must not survive the join, and a soft hyphen after
+        # a digit becomes a real hyphen rather than an invisible one inside the
+        # number.
+        self.assertEqual(merge_text("###### 1917-", "начало новой эпохи."), "1917-начало новой эпохи.")
+        self.assertEqual(merge_text("Письма 1917\xad", "1922 годов."), "Письма 1917-1922 годов.")
+
 
 if __name__ == "__main__":
     unittest.main()

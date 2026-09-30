@@ -2422,8 +2422,12 @@ def merge_text(left: str, right: str) -> str:
         if closed and closed[-1].isdigit():
             # A hyphen after a digit is a range or ordinal mark, not a line
             # break: `1917-` + `1922` reads `1917-1922`, `2-` + `го` reads
-            # `2-го`. Keep the hyphen and insert nothing.
-            return left.rstrip() + right
+            # `2-го`. Keep a hyphen either way — a soft hyphen here would
+            # otherwise leave an invisible marker inside the number.
+            kept = left.rstrip()
+            if kept.endswith("\xad"):
+                kept = kept[:-1] + "-"
+            return _HEADING_PREFIX_RE.sub("", kept) + right
         return _HEADING_PREFIX_RE.sub("", closed) + right
     left_stripped = left.rstrip()
     right_stripped = right.lstrip()
