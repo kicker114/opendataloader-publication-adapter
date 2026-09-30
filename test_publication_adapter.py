@@ -2,7 +2,14 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from publication_adapter import DEFAULT_DETACHABLE_RULES, Element, adapt, load_elements, remove_page_furniture
+from publication_adapter import (
+    DEFAULT_DETACHABLE_RULES,
+    Element,
+    adapt,
+    load_elements,
+    merge_text,
+    remove_page_furniture,
+)
 
 
 def element(index, kind, page, bbox, content, font="Body", size=10.0):
@@ -468,6 +475,55 @@ class PublicationAdapterTest(unittest.TestCase):
         ]
 
         self.assertEqual(adapt(elements), "свидетельствует следующий комментарий.\n")
+
+    def test_word_tail_drops_list_bullet(self):
+        elements = [
+            element(0, "paragraph", 1, (49, 579.4, 380.7, 605.6), "свидетельству\xad", size=10.0),
+            element(1, "list item", 1, (49, 553.8, 380.6, 579.9), "ет следующий комментарий.", size=10.0),
+        ]
+
+        output = adapt(elements)
+
+        self.assertIn("свидетельствует следующий комментарий.", output)
+        self.assertNotIn("- ет", output)
+
+    def test_blank_line_between_multi_line_fragments_is_kept(self):
+        # The gap allowance is a fraction of a *line* box: two three-line
+        # fragments one blank line apart are separate paragraphs.
+        elements = [
+            element(0, "paragraph", 1, (49, 600.0, 380.7, 678.6), "первый абзац из трех строк с текстом письма", size=10.0),
+            element(1, "paragraph", 1, (49, 496.4, 380.7, 575.0), "второй абзац из трех строк и он отдельный.", size=10.0),
+        ]
+
+        self.assertEqual(
+            adapt(elements),
+            "первый абзац из трех строк с текстом письма\n\nвторой абзац из трех строк и он отдельный.\n",
+        )
+
+    def test_word_tail_across_pages_requires_same_column(self):
+        # Widths are the only usable evidence across a page boundary.
+        same_column = [
+            element(0, "paragraph", 3, (49, 100, 380, 120), "и это был ультра-", size=10.0),
+            element(1, "paragraph", 4, (49, 100, 380, 120), "маленькое слово.", size=10.0),
+        ]
+        other_column = [
+            element(0, "paragraph", 3, (49, 100, 380, 120), "и это был ультра-", size=10.0),
+            element(1, "paragraph", 4, (49, 100, 140, 120), "маленькая колонка совсем другой ширины", size=10.0),
+        ]
+
+        self.assertIn("ультрамаленькое", adapt(same_column))
+        self.assertIn("ультра-\n\nмаленькая колонка", adapt(other_column))
+
+    def test_hyphen_after_digit_is_a_range_mark(self):
+        elements = [
+            element(0, "paragraph", 1, (49, 600, 380, 620), "Письма 1917-", size=10.0),
+            element(1, "paragraph", 1, (49, 580, 380, 600), "1922 годов публикуются здесь.", size=10.0),
+        ]
+
+        self.assertEqual(adapt(elements), "Письма 1917-1922 годов публикуются здесь.\n")
+
+    def test_ordinal_hyphen_is_kept(self):
+        self.assertEqual(merge_text("было 2-", "го января."), "было 2-го января.")
 
 
 if __name__ == "__main__":

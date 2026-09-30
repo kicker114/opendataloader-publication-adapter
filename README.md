@@ -35,7 +35,9 @@ not blocked by a page scan sitting on the boundary.
 - It does not split a table of contents that OpenDataLoader already emitted as one flat paragraph.
 - It does not force column reflow on pages with three or more detected x-clusters.
 - It does not decide whether a hyphen is a line-break artifact or part of a
-  compound word; both are closed up (`коммунисты-` + `футуристы` reads as one word).
+  compound word; both are closed up (`коммунисты-` + `футуристы` reads as one
+  word). A hyphen *after a digit* is the exception — it is a range or ordinal
+  mark and is kept (`1917-` + `1922` reads `1917-1922`, `2-` + `го` reads `2-го`).
 
 ## Publication Cleanup Principles
 
@@ -66,13 +68,17 @@ reaching for `--detachable-blocks`.
    sign of the y delta.
 5. **A blank line is a paragraph break; a touching edge is not.** Two boxes that
    only touch are consecutive lines; a gap of roughly one line box means a new
-   paragraph, and must stay separate.
+   paragraph, and must stay separate. Measure that gap against a *line* box
+   (the font size), never against the fragment height — two multi-line
+   fragments one blank line apart would otherwise slip through and lose the
+   break.
 6. **A word cannot be interrupted by a block boundary.** A fragment ending in a
    hyphen or soft hyphen is continued by the next fragment whatever the engine
    called it — type, font and geometry guards do not apply. Require a lowercase
    continuation so a word tail lost at a page break is not glued onto unrelated
-   text, and drop any Markdown heading prefix from the join: a mis-tagged tail
-   otherwise lands `######` inside the word.
+   text, and drop any block prefix from the join: a mis-tagged tail otherwise
+   lands `######` or `- ` inside the word. Across a page boundary the column
+   width is the only usable evidence, so that guard stays.
 7. **Prefer a JSON-level fix over a rule-level one.** Page numbers are removed
    from the JSON before adapting, not patched out of the Markdown, so the merge
    logic never sees them in the first place.
@@ -122,6 +128,14 @@ python3 publication_adapter.py \
 
 `--no-images` drops every image element — page scans, plates, diagrams — so the
 Markdown carries text only. The image files themselves are untouched on disk.
+
+The drop happens before adaptation, not at render time: the structural passes
+then see a document without images, so `--no-images` combined with
+`--detachable-blocks` can classify a thin bottom block as an insert where an
+image caption would otherwise have protected it, and page bands are measured
+without the scans. Use it when you want the text as it reads without the
+pictures; use `page_furniture.py` when you want the image removal to be a
+deliberate, auditable step.
 
 Scanned books: prune the furniture out of the JSON first.
 

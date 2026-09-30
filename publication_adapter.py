@@ -22,6 +22,9 @@ DOT_ENCODED_RE = re.compile(r"\.[A-Za-z]")
 TRAILING_HYPHEN_RE = re.compile(r"(?:-|\xad)\s*$")
 # Markdown 标题前缀（`#`..`######` + 空白），合并成正文块时需要去掉。
 _HEADING_PREFIX_RE = re.compile(r"^\s*#{1,6}\s+")
+# 承接断词的块可能带块级前缀（标题标记或列表符号），粘连前必须剥掉，
+# 否则前缀会落进词中间（`свидетельству- ет`）。
+_BLOCK_PREFIX_RE = re.compile(r"^\s*(?:#{1,6}\s+|[-*+]\s+|\d{1,3}[.)]\s+)")
 # 可承接断词的块类型：正文、标题、列表。脚注、表格、图注不在其列 —— 断词
 # 不会跨到这些块上，粘连会把脚注/图注并进正文。
 _WORD_TAIL_TYPES = frozenset({"paragraph", "text block", "heading", "list item", "list"})
@@ -2060,13 +2063,19 @@ def should_merge_paragraph(previous: Element, current: Element) -> bool:
     # the middle of a word cannot be a block boundary, so the type, font and
     # geometry guards do not apply. Require a lowercase tail so that a
     # continuation lost at a page break is not glued onto unrelated text.
-    if (
+    word_tail = (
         previous.type in _WORD_TAIL_TYPES
         and current.type in _WORD_TAIL_TYPES
         and TRAILING_HYPHEN_RE.search(previous.content)
         and _starts_word_tail(current.content)
-    ):
-        return True
+    )
+    if word_tail:
+        if previous.page == current.page:
+            return True
+        # Across a page boundary the geometry guards no longer apply either
+        # (the two coordinate systems are unrelated), so the column width is
+        # the only remaining evidence that this is the same line of text.
+        return _same_column_width(previous, current)
     if previous.type not in BODY_TYPES or current.type not in BODY_TYPES:
         return False
     if previous.content.startswith("#") or current.content.startswith("#"):
@@ -2092,10 +2101,19 @@ def should_merge_paragraph(previous: Element, current: Element) -> bool:
     elif previous.bbox and current.bbox:
         # Cross-page: bboxes live in different coordinate systems, so fall
         # back to a width-compatibility guard.
-        width_base = max(previous.width, current.width, 1.0)
-        if abs(previous.width - current.width) / width_base > 0.28:
+        if not _same_column_width(previous, current):
             return False
     return True
+
+
+def _same_column_width(previous: Element, current: Element) -> bool:
+    """Whether two fragments are wide enough alike to share a text column.
+
+    The only usable evidence across a page boundary, where the two bboxes live
+    in different coordinate systems.
+    """
+    width_base = max(previous.width, current.width, 1.0)
+    return abs(previous.width - current.width) / width_base <= 0.28
 
 
 def _is_reading_adjacent(previous: Element, current: Element) -> bool:
@@ -2133,8 +2151,16 @@ def _is_reading_adjacent(previous: Element, current: Element) -> bool:
     # (e.g. `正式通过` → `《广东省…》`). Both are consecutive lines, so the
     # boxes must overlap or nearly touch; a blank line between them (a gap of
     # roughly one line box) is a paragraph break, not a continuation.
+    #
+    # The allowance is a fraction of a *line* box, never of the fragment
+    # height: two multi-line fragments separated by a blank line would slip
+    # through a height-scaled threshold and lose their paragraph break.
     gap = max(previous.y0, current.y0) - min(previous.y1, current.y1)
-    if gap > 0.35 * min(previous_height, current_height):
+    line_box = min(previous_height, current_height)
+    for size in (previous.font_size, current.font_size):
+        if size:
+            line_box = min(line_box, size)
+    if gap > 0.5 * line_box:
         return False
     if -gap > 20.0:
         return False
@@ -2387,10 +2413,16 @@ def merge_text(left: str, right: str) -> str:
     closed = TRAILING_HYPHEN_RE.sub("", left)
     if closed != left:
         # The tail of a broken word is body text even when the engine tagged
-        # its fragment as a heading, so a Markdown heading prefix on either
-        # side of the join is spurious — without this, `######` lands inside
-        # the word (e.g. `свидетельству###### ет`).
-        return _HEADING_PREFIX_RE.sub("", closed) + _HEADING_PREFIX_RE.sub("", right).lstrip()
+        # its fragment as a heading or a list item, so a block prefix on the
+        # tail is spurious — without this, `######` or `- ` lands inside the
+        # word (e.g. `свидетельству###### ет`, `свидетельству- ет`).
+        right = _BLOCK_PREFIX_RE.sub("", right).lstrip()
+        if closed and closed[-1].isdigit():
+            # A hyphen after a digit is a range or ordinal mark, not a line
+            # break: `1917-` + `1922` reads `1917-1922`, `2-` + `го` reads
+            # `2-го`. Keep the hyphen and insert nothing.
+            return left.rstrip() + right
+        return _HEADING_PREFIX_RE.sub("", closed) + right
     left_stripped = left.rstrip()
     right_stripped = right.lstrip()
     if not left_stripped or not right_stripped:
@@ -2463,7 +2495,10 @@ def main() -> int:
     parser.add_argument(
         "--no-images",
         action="store_true",
-        help="Emit pure text: drop every image element (page scans, plates, diagrams) instead of linking it.",
+        help=(
+            "Emit pure text: drop every image element (page scans, plates, diagrams) instead of linking it. "
+            "Images are dropped before adaptation, so structural decisions see the document without them."
+        ),
     )
     parser.add_argument(
         "--audit",
