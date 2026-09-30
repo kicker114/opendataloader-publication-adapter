@@ -39,6 +39,17 @@ class PageFurnitureTest(unittest.TestCase):
 
         self.assertEqual([node["content"] for node in result], ["Body text of the page."])
 
+    def test_removes_folio_at_either_page_end(self):
+        # The text layer may run top-down or bottom-up; the folio is recognised
+        # by shape, so both ends are checked.
+        for bbox in ((49.0, 24.0, 90.0, 40.0), (49.0, 583.0, 90.0, 599.0)):
+            with self.subTest(bbox=bbox):
+                kids = page(7, text("114", bbox), text("Body text of the page.", (49.0, 200.0, 380.0, 500.0)))
+
+                result = run(kids)
+
+                self.assertEqual([node["content"] for node in result], ["Body text of the page."])
+
     def test_keeps_number_that_is_content(self):
         # Same digits, but mid-page and inside the text column: a letter number
         # or index reference, not a folio.

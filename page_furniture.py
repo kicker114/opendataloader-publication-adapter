@@ -95,7 +95,13 @@ def page_text_lengths(kids: list[Any]) -> dict[int, int]:
 
 
 def is_folio(node: dict[str, Any], page_width: float, page_height: float, band: float) -> bool:
-    """A page number: bare digits, top band, outer x position."""
+    """A page number: bare digits in an end band, at an outer x position.
+
+    Both ends of the page are checked. An OCR text layer may run top-down or
+    bottom-up depending on how the page box is rotated, and the caller cannot
+    know which without measuring, so the folio is recognised by *shape* —
+    isolated digits at an outer x, at either end — rather than by "the top".
+    """
     if str(node.get("type", "")).strip() not in {"paragraph", "heading", "list item"}:
         return False
     bbox = node.get("bounding box")
@@ -104,7 +110,9 @@ def is_folio(node: dict[str, Any], page_width: float, page_height: float, band: 
     if not BARE_NUMBER_RE.match(node.get("content") or ""):
         return False
     outer_left, outer_right = 0.25 * page_width, 0.68 * page_width
-    return bbox[1] < band * page_height and (bbox[0] < outer_left or bbox[0] > outer_right)
+    outer_x = bbox[0] < outer_left or bbox[0] > outer_right
+    in_end_band = bbox[1] < band * page_height or bbox[3] > (1.0 - band) * page_height
+    return outer_x and in_end_band
 
 
 def is_full_page_image(node: dict[str, Any], page_width: float, page_height: float, ratio: float) -> bool:
@@ -171,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Page ranges whose full-page scans must survive pruning, e.g. '1-9,193-225' (photo inserts).",
     )
     parser.add_argument("--min-text-chars", type=int, default=250, help="A page below this many characters keeps its scan.")
-    parser.add_argument("--folio-band", type=float, default=0.085, help="Top band height, as a fraction of the page.")
+    parser.add_argument("--folio-band", type=float, default=0.085, help="Height of the band at either end of the page, as a fraction of the page.")
     parser.add_argument("--full-page-ratio", type=float, default=0.85, help="Image area / page area above which a scan counts as full page.")
     parser.add_argument("--page-width", type=float, default=DEFAULT_PAGE_WIDTH)
     parser.add_argument("--page-height", type=float, default=DEFAULT_PAGE_HEIGHT)

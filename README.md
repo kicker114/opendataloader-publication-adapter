@@ -20,8 +20,10 @@ not blocked by a page scan sitting on the boundary.
 - Removes page markers by generating Markdown from JSON directly.
 - Joins line fragments into paragraphs, both within a page and across page
   boundaries, in either vertical direction (see `Publication Cleanup Principles`).
-- Closes words broken across lines, for both the ASCII hyphen and the OCR soft
-  hyphen `U+00AD`.
+- Closes words broken across fragments, for both the ASCII hyphen and the OCR
+  soft hyphen `U+00AD`. Inside a fragment (where the engine already joined the
+  lines) only the soft hyphen is closed, and only when a letter follows: a
+  hyphen there is more often a compound than a line break.
 - Repairs drop caps when the oversized first letter is already present in JSON.
 - Reorders high-confidence two-column pages by column.
 - Keeps tables out of paragraph merging and renders them as Markdown tables when possible.
@@ -47,12 +49,13 @@ deciding what is page furniture and what is content — apply them before
 reaching for `--detachable-blocks`.
 
 1. **Furniture is decided by geometry, not by text.** A page number is a bare
-   number sitting in the top or bottom band at an outer x position, in a size
-   close to the body. Matching counts (`y0 < 0.085 * page_height`, outer x,
-   bare digits) found 119 folios in the sample book, including OCR-degraded
-   values such as `14` for `114` — those are still folios, because position and
-   size say so. Never remove a number by value alone: letter numbers, dates and
-   index page references live in the same pages.
+   number sitting in an end band at an outer x position, in a size close to the
+   body — *either* end, because the text layer may run top-down or bottom-up and
+   you cannot know which without measuring. Matching counts (`y0` inside the end
+   band, outer x, bare digits) found 119 folios in the sample book, including
+   OCR-degraded values such as `14` for `114` — those are still folios, because
+   position and size say so. Never remove a number by value alone: letter
+   numbers, dates and index page references live in the same pages.
 2. **Repetition is not the test for a running head.** Repeated short lines
    (`Твой Счен`, `Целую.`) were letter signatures — content, not headers. This
    book had no running heads at all; the folios were the only page furniture.

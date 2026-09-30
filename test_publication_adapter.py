@@ -8,6 +8,7 @@ from publication_adapter import (
     adapt,
     load_elements,
     merge_text,
+    normalize_text,
     remove_page_furniture,
 )
 
@@ -456,6 +457,12 @@ class PublicationAdapterTest(unittest.TestCase):
         ]
 
         self.assertEqual(adapt(elements), "провела на курорте Friedrichroda.\n")
+
+    def test_soft_hyphen_before_a_number_is_not_closed(self):
+        # The word tail is gone (page break): closing would glue the stump onto
+        # the number that follows.
+        self.assertEqual(normalize_text("в сво\xad 12 Ср. дневниковые записи"), "в сво\xad 12 Ср. дневниковые записи")
+        self.assertEqual(normalize_text("скла\xad дывалась в общении"), "складывалась в общении")
 
     def test_no_images_emits_pure_text(self):
         elements = [

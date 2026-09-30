@@ -2360,8 +2360,10 @@ _CJK_ADJACENT_SPACE_RE = re.compile(
 )
 
 
-# 片段内部残留的折行软连字符（后面还有词尾）：连同折行空白一并收敛。
-_SOFT_HYPHEN_BREAK_RE = re.compile(r"\xad\s+(?=\S)")
+# 片段内部残留的折行软连字符：只有后面确实还接着词尾（字母）时才闭合。
+# 后接数字或标点说明该词的词尾已经丢失（页边界/结构断点），此时把标记和
+# 空白留在原处，不要把残词粘到后面的编号或数字上。
+_SOFT_HYPHEN_BREAK_RE = re.compile(r"\xad\s+(?=[^\W\d_])")
 
 
 def normalize_text(text: str) -> str:
